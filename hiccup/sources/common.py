@@ -1,6 +1,7 @@
 """
 Helpers shared by the source readers.
 """
+import netCDF4 as nc
 import numpy as np
 
 from hiccup.constants import G, GAMMA_STD, RD
@@ -10,12 +11,25 @@ from hiccup.constants import G, GAMMA_STD, RD
 # Grid and record checks
 def check_grid(lat, lon):
     """Regular global lat-lon: uniform spacing, latitudes from pole to pole
-    (either direction), longitudes covering 360 degrees."""
-    dlat, dlon = np.diff(lat), np.diff(lon)
-    if not (np.allclose(dlat, dlat[0]) and np.isclose(abs(lat[0]), 90) and np.isclose(lat[0], -lat[-1])):
+    (either direction), longitudes covering 360 degrees. Returns float64
+    (lat, lon) at their nominal spacing, so coordinates stored in float32
+    (0.1 degree grids are not exact in float32) do not skew the stencil."""
+    lat = np.asarray(lat, np.float64)
+    lon = np.asarray(lon, np.float64)
+    # stored coordinates are often float32: allow its rounding, not real irregularity
+    tol = 1e-4
+    if not (np.isclose(abs(lat[0]), 90, atol=tol) and np.isclose(lat[0], -lat[-1], atol=tol)):
         raise ValueError('latitudes must be uniform from pole to pole')
-    if not (np.allclose(dlon, dlon[0]) and dlon[0] > 0 and np.isclose(dlon[0] * lon.size, 360)):
+    lat0 = np.copysign(90.0, lat[0])
+    dlat = -2.0 * lat0 / (lat.size - 1)
+    lat_n = lat0 + dlat * np.arange(lat.size)
+    if np.abs(lat - lat_n).max() > tol:
+        raise ValueError('latitudes must be uniform from pole to pole')
+    dlon = 360.0 / lon.size
+    lon_n = lon[0] + dlon * np.arange(lon.size)
+    if np.abs(lon - lon_n).max() > tol:
         raise ValueError('longitudes must be uniform, increasing and global')
+    return lat_n, lon_n
 
 
 def level_last(a):
@@ -37,18 +51,21 @@ def read_var(ds, name, it=0, allow_missing=False):
     return a
 
 
-def time_index(ds, hour):
-    """Index of the record at the requested hour (files holding one day)."""
+def time_index(ds, hour, date=None):
+    """Index of the record at the requested hour (and date, if given), from
+    the decoded time coordinate. A file holding one record must still be at
+    the requested time, so a mislabeled IC cannot slip through."""
     tname = 'time' if 'time' in ds.variables else 'valid_time'
     t = ds[tname]
-    if t.size == 1:
-        return 0
-    units = t.units.split()[0]
-    vals = np.asarray(t[:], np.float64) * {'minutes': 1 / 60, 'hours': 1, 'seconds': 1 / 3600}[units]
-    hit = np.where(np.isclose(vals % 24, hour))[0]
-    if hit.size != 1:
-        raise ValueError(f'hour {hour} not found in {ds.filepath()}')
-    return int(hit[0])
+    times = nc.num2date(np.atleast_1d(t[:]), t.units, getattr(t, 'calendar', 'standard'))
+    hit = [i for i, x in enumerate(times)
+           if x.hour == int(hour) and x.minute == 0
+           and (date is None or f'{x.year:04d}-{x.month:02d}-{x.day:02d}' == date)]
+    if len(hit) != 1:
+        want = f'{date} ' if date else ''
+        have = ', '.join(f'{x:%Y-%m-%d %H:%M}' for x in times[:8])
+        raise ValueError(f'{want}{int(hour):02d}Z not found in {ds.filepath()} (has {have})')
+    return hit[0]
 
 
 # --------------------------------------------------------------------------------------------------

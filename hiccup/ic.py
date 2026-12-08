@@ -230,7 +230,7 @@ def run_chunks(out, cfg, task, ntasks, log):
         return 0
     t0 = time.time()
     src = load_source(cfg['source'], cfg['atm'], cfg['sfc'], cfg['ab'], cfg['hour'],
-                      cfg['snow_to_ice'], log)
+                      cfg['snow_to_ice'], log, cfg['date'])
     vert = load_vert(cfg['vert'])
     topo = nc.Dataset(cfg['topo'])
     log(f'task {task}: source loaded in {time.time() - t0:.0f} s')

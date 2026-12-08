@@ -26,16 +26,16 @@ SNOW = 'cswc'
 
 # --------------------------------------------------------------------------------------------------
 # Reading
-def read_source(kind, atm, sfc, ab, fields, hour):
-    """Read one source analysis at the given hour."""
+def read_source(kind, atm, sfc, ab, fields, hour, date=None):
+    """Read one source analysis at the given hour (and date, YYYY-MM-DD, if given)."""
     if kind in ('era5-ml', 'ifs-ml'):
-        return read_ecmwf_ml(atm, sfc, ab, fields, hour)
+        return read_ecmwf_ml(atm, sfc, ab, fields, hour, date)
     if kind == 'era5-pl':
-        return read_era5_pl(atm, sfc, fields, hour)
+        return read_era5_pl(atm, sfc, fields, hour, date)
     if kind == 'merra2-ml':
-        return read_merra2_ml(atm, fields, hour)
+        return read_merra2_ml(atm, fields, hour, date)
     if kind == 'merra2-pl':
-        return read_merra2_pl(atm, fields, hour)
+        return read_merra2_pl(atm, fields, hour, date)
     raise ValueError(f'unknown source {kind}')
 
 

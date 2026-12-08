@@ -11,14 +11,14 @@ import numpy as np
 
 from hiccup import horiz
 from hiccup.constants import G, RD, ZVIR, qsat_liq
-from hiccup.sources.common import time_index
+from hiccup.sources.common import check_grid, time_index
 from hiccup.targets import get_target
 from hiccup.writer import ColumnWriter
 
 
 # --------------------------------------------------------------------------------------------------
 # Hydrostatic check
-def z500_error(d, pi, ref_pl, hour):
+def z500_error(d, pi, ref_pl, hour, date=None):
     """Recomputed minus analysed 500 hPa height [m] at the sampled columns.
     ref_pl: pressure-level file with ERA5 z (geopotential) or MERRA-2 H (height)."""
     Tv = d['t'] * (1 + ZVIR * d['qv'])
@@ -32,12 +32,12 @@ def z500_error(d, pi, ref_pl, hour):
         latname = 'latitude' if 'latitude' in e.variables else 'lat'
         lonname = 'longitude' if 'longitude' in e.variables else 'lon'
         k500 = int(np.where(np.isclose(e[levname][:], 500))[0][0])
-        it = time_index(e, hour)
+        it = time_index(e, hour, date)
         zname = 'z' if 'z' in e.variables else 'H'
         zf = np.ma.filled(np.ma.asarray(e[zname][it, k500]).astype(np.float64), np.nan)
         if zname == 'z':
             zf /= G                                       # geopotential -> height
-        elat, elon = e[latname][:].data, e[lonname][:].data
+        elat, elon = check_grid(e[latname][:].data, e[lonname][:].data)
     jj, ii, wy, wx = horiz.horiz_stencil(d['lat'], d['lon'], float(elat[0]), float(elat[1] - elat[0]),
                                          elat.size, float(elon[0]), float(elon[1] - elon[0]),
                                          elon.size, False)
@@ -83,6 +83,10 @@ def run_check(out, nsample=20000, ref_pl=None):
         fin = bool(np.isfinite(x).all())
         ok &= fin
         lines.append(f'  {names[k]:22s} min {np.nanmin(x):12.5g} max {np.nanmax(x):12.5g} finite {fin}')
+    for k in ['t', 'ps']:
+        if not (d[k] > 0).all():
+            ok = False
+            lines.append(f'  FAIL: nonpositive {names[k]}')
     for k in ['qv', 'qc', 'qi', 'o3']:
         if (d[k] < 0).any():
             ok = False
@@ -109,14 +113,18 @@ def run_check(out, nsample=20000, ref_pl=None):
     # hydrostatic check against the source's own analysed 500 hPa height, only
     # where 500 hPa is well above the surface (closer to the ground the
     # analysed z500 is itself extrapolated)
-    if ref_pl:
-        dz = z500_error(d, pi, ref_pl, cfg['hour'])
-        valid = (pi[:, -1] > 7.0e4) & np.isfinite(dz)
-        lines.append(f'  z500 (recomputed - analysed): mean {dz[valid].mean():.2f} m, '
-                     f'std {dz[valid].std():.2f} m, max |.| {np.abs(dz[valid]).max():.1f} m '
-                     f'({valid.sum()} columns with ps > 700 hPa)')
-        ok &= abs(dz[valid].mean()) < 5 and dz[valid].std() < 10
-    else:
+    if not ref_pl:
         lines.append('  z500: skipped (no pressure-level reference file)')
+    else:
+        with np.errstate(divide='ignore', invalid='ignore'):   # bad columns fail above
+            dz = z500_error(d, pi, ref_pl, cfg['hour'], cfg['date'])
+        valid = (pi[:, -1] > 7.0e4) & np.isfinite(dz)
+        if not valid.any():
+            lines.append('  z500: skipped (no sampled columns with ps > 700 hPa)')
+        else:
+            lines.append(f'  z500 (recomputed - analysed): mean {dz[valid].mean():.2f} m, '
+                         f'std {dz[valid].std():.2f} m, max |.| {np.abs(dz[valid]).max():.1f} m '
+                         f'({valid.sum()} columns with ps > 700 hPa)')
+            ok &= abs(dz[valid].mean()) < 5 and dz[valid].std() < 10
     lines.append('CHECK PASSED' if ok else 'CHECK FAILED')
     return bool(ok), lines

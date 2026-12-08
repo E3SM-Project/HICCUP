@@ -12,8 +12,10 @@ import numpy as np
 import pytest
 
 from hiccup import __version__, sources
+from hiccup.check import run_check
 from hiccup.cli import main
 from hiccup.ic import make_config, make_ic
+from hiccup.sources import common
 from hiccup.writer import ColumnWriter
 
 from synthetic import make_era5_ml
@@ -166,8 +168,52 @@ def test_era5_pressure_levels_with_z500(tmp_path):
     topo = os.path.join(TEST_DATA, 'USGS-topo_ne30-np4_smoothedx6t_20260403.nc')
     out = str(tmp_path / 'ic.nc')
     cfg = make_config(source='era5-pl', atm=atm, sfc=sfc, topo=topo, vert=VERT,
-                      date='2008-10-05', hour=0, ref=atm)
+                      date='2008-10-01', hour=0, ref=atm)
     lines = []
     assert make_ic(out, cfg, task=0, ntasks=1, log=lines.append) == 0
     z = [s for s in lines if 'z500' in s][0]
     assert 'columns with ps > 700 hPa' in z
+
+
+def test_wrong_time_refused(inputs, tmp_path):
+    """Single-record files must hold the requested date and hour."""
+    for kw in (dict(hour=0), dict(date='2011-05-20')):
+        cfg = config(inputs, **kw)
+        with pytest.raises(ValueError, match='not found'):
+            make_ic(str(tmp_path / 'ic.nc'), cfg, task=0, ntasks=1, force=True, log=quiet)
+
+
+def test_float32_tenth_degree_grid():
+    """0.1 degree coordinates stored as float32 are accepted and regularized."""
+    lat = (90.0 - 0.1 * np.arange(1801)).astype(np.float32)
+    lon = (0.1 * np.arange(3600)).astype(np.float32)
+    assert not np.allclose(np.diff(lat), np.diff(lat)[0])   # what tripped the old check
+    la, lo = common.check_grid(lat, lon)
+    assert la.dtype == np.float64 and la[-1] == -90.0
+    assert np.abs(np.diff(la) + 0.1).max() < 1e-12 and np.abs(np.diff(lo) - 0.1).max() < 1e-12
+    with pytest.raises(ValueError):
+        common.check_grid(lat[:-3], lon)
+
+
+def test_check_catches_bad_ps_and_empty_z500_sample(tmp_path):
+    atm = os.path.join(TEST_DATA, 'HICCUP_TEST.ERA5.atm.low-res.nc')
+    sfc = os.path.join(TEST_DATA, 'HICCUP_TEST.ERA5.sfc.low-res.nc')
+    topo = os.path.join(TEST_DATA, 'USGS-topo_ne30-np4_smoothedx6t_20260403.nc')
+    out = str(tmp_path / 'ic.nc')
+    cfg = make_config(source='era5-pl', atm=atm, sfc=sfc, topo=topo, vert=VERT,
+                      date='2008-10-01', hour=0, ref=atm)
+    make_ic(out, cfg, task=0, ntasks=1, check=False, log=quiet)
+    with nc.Dataset(out) as o:
+        ncol = len(o.dimensions['ncol'])
+    # the one sampled column put on high ground: none passes the ps > 700 hPa cut
+    col = np.random.default_rng(0).choice(ncol, 1, replace=False)[0]
+    w = ColumnWriter(out)
+    w.write('ps', col, np.array([6.0e4]))
+    w.close()
+    ok, lines = run_check(out, nsample=1, ref_pl=atm)
+    assert any('z500: skipped' in s for s in lines)
+    w = ColumnWriter(out)
+    w.write('ps', 0, np.zeros(10))
+    w.close()
+    ok, lines = run_check(out, nsample=ncol, ref_pl=atm)
+    assert not ok and any('nonpositive ps' in s for s in lines)

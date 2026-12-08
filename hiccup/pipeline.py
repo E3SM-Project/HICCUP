@@ -17,10 +17,10 @@ TRACERS = [('clwc', 'qc'), ('ciwc', 'qi'), ('o3', 'o3')]
 
 # --------------------------------------------------------------------------------------------------
 # Inputs
-def load_source(kind, atm, sfc, ab, hour, snow_to_ice=True, log=print):
+def load_source(kind, atm, sfc, ab, hour, snow_to_ice=True, log=print, date=None):
     """Read a source and check it has every field; add snow to cloud ice if asked."""
     fields = FIELDS + ([SNOW] if snow_to_ice else [])
-    src = read_source(kind, atm, sfc, ab, fields, hour)
+    src = read_source(kind, atm, sfc, ab, fields, hour, date)
     missing = [f for f in FIELDS if f not in src.f3d]
     if missing:
         raise ValueError(f'missing source fields: {missing}')

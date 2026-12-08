@@ -16,14 +16,14 @@ MERRA2_NAMES = {'t': 'T', 'q': 'QV', 'u': 'U', 'v': 'V', 'clwc': 'QL', 'ciwc': '
 
 # --------------------------------------------------------------------------------------------------
 # Model levels
-def read_merra2_ml(atm_file, fields, hour):
+def read_merra2_ml(atm_file, fields, hour, date=None):
     """MERRA-2 inst3_3d_asm_Nv: 72 hybrid levels (level 1 = top). DELP and
     PS give the level pressures; a and b are fitted from them (and from PL
     for full levels) rather than typed in."""
     a = nc.Dataset(atm_file)
     lat, lon = a['lat'][:].data, a['lon'][:].data
-    check_grid(lat, lon)
-    it = time_index(a, hour)
+    lat, lon = check_grid(lat, lon)
+    it = time_index(a, hour, date)
     ps = read_var(a, 'PS', it)
     delp = read_var(a, 'DELP', it)
     ptop = ps - delp.sum(0)
@@ -50,13 +50,13 @@ def read_merra2_ml(atm_file, fields, hour):
 
 # --------------------------------------------------------------------------------------------------
 # Pressure levels
-def read_merra2_pl(atm_file, fields, hour):
+def read_merra2_pl(atm_file, fields, hour, date=None):
     """MERRA-2 inst3_3d_asm_Np: 42 pressure levels; underground levels are
     missing and are filled below the lowest valid level (_fill_below_ground)."""
     a = nc.Dataset(atm_file)
     lat, lon = a['lat'][:].data, a['lon'][:].data
-    check_grid(lat, lon)
-    it = time_index(a, hour)
+    lat, lon = check_grid(lat, lon)
+    it = time_index(a, hour, date)
     plev = a['lev'][:].data * 100.0
     order = np.argsort(plev)
     plev = plev[order]
