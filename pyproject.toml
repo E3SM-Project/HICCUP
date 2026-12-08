@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hiccup"
+dynamic = ["version"]
+description = "Hindcast Initial Condition Creation Utility/Processor: E3SM atmosphere initial conditions from reanalysis"
+readme = "README.md"
+license = {file = "LICENSE"}
+authors = [{name = "Walter Hannah"}, {name = "Benjamin Hillman"}]
+requires-python = ">=3.9"
+dependencies = ["numpy", "numba", "netCDF4"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+hiccup = "hiccup.cli:main"
+
+[project.urls]
+Repository = "https://github.com/E3SM-Project/HICCUP"
+
+[tool.setuptools.dynamic]
+version = {attr = "hiccup.__version__"}
+
+[tool.setuptools.packages.find]
+include = ["hiccup*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
