@@ -1,0 +1,119 @@
+"""
+Command line interface.
+
+  hiccup ic     make an IC file: create, fill and check in one call. Run it the
+                same way on one process or under srun with one task per node;
+                rerun it to resume
+  hiccup check  check sampled columns of an IC file again
+"""
+import argparse
+import os
+import sys
+
+from hiccup import __version__, sources
+from hiccup.targets import TARGETS
+
+
+# --------------------------------------------------------------------------------------------------
+# hiccup ic
+def cmd_ic(a, p):
+    from hiccup.ic import make_config, make_ic
+    found = sources.find_files(a.source, a.src_dir, a.date, a.hour) if a.src_dir else {}
+    atm = a.atm or found.get('atm')
+    sfc = a.sfc or found.get('sfc')
+    ab = a.ab or found.get('ab')
+    ref = a.ref_pl or found.get('ref')
+    if not atm:
+        p.error(f'no {a.source} file for {a.date} {a.hour:02d}Z in {a.src_dir}'
+                if a.src_dir else 'give --src-dir or --atm')
+    for opt in sources.needs(a.source):
+        if not {'sfc': sfc, 'ab': ab}[opt]:
+            p.error(f'--source {a.source} needs --{opt} (or a --src-dir that holds it)')
+    for f in [atm, sfc, ab, ref, a.topo, a.vert]:
+        if f and not os.path.isfile(f):
+            p.error(f'missing input: {f}')
+    cfg = make_config(target=a.target, source=a.source, atm=atm, sfc=sfc, ab=ab, topo=a.topo,
+                      vert=a.vert, date=a.date, hour=a.hour, horiz=a.horiz,
+                      wind_tf_depth=a.wind_tf_depth, snow_to_ice=a.snow_to_ice, chunk=a.chunk,
+                      ref=ref)
+    log = lambda s: print(s, flush=True)
+    return make_ic(a.out, cfg, task=a.task, ntasks=a.ntasks, force=a.force, wait=a.wait,
+                   check=a.check, nsample=a.nsample, log=log)
+
+
+# --------------------------------------------------------------------------------------------------
+# hiccup check
+def cmd_check(a, p):
+    import json
+
+    import netCDF4 as nc
+
+    from hiccup.ic import check_and_record
+    if not os.path.isfile(a.out):
+        p.error(f'no such file: {a.out}')
+    ref = a.ref_pl
+    if ref is None:
+        with nc.Dataset(a.out) as o:
+            ref = json.loads(o.hiccup_config).get('ref')
+    ok, _ = check_and_record(a.out, a.nsample, ref, lambda s: print(s, flush=True))
+    return 0 if ok else 1
+
+
+# --------------------------------------------------------------------------------------------------
+# Parser
+def parser():
+    p = argparse.ArgumentParser(prog='hiccup', description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--version', action='version', version=f'hiccup {__version__}')
+    sp = p.add_subparsers(dest='cmd', required=True)
+
+    i = sp.add_parser('ic', help='make an IC file (create, fill, check; rerun to resume)')
+    i.add_argument('--out', required=True, help='output IC file (CDF5)')
+    i.add_argument('--source', choices=sources.SOURCES, required=True,
+                   help='source and level type (model levels preferred)')
+    i.add_argument('--src-dir', help='directory with source files named as the download '
+                   'scripts write them; --atm, --sfc, --ab, --ref-pl override single files')
+    i.add_argument('--atm', help='3D fields (netCDF); MERRA-2: the whole file')
+    i.add_argument('--sfc', help='era5/ifs-ml: lnsp and z on level 1; era5-pl: sp and z')
+    i.add_argument('--ab', help='era5/ifs-ml: half-level a [Pa] b (text, from GRIB pv)')
+    i.add_argument('--topo', required=True, help='topography file with lat_d, lon_d, PHIS_d '
+                   '(sets the target grid and column order)')
+    i.add_argument('--vert', required=True, help='vertical grid file (hyam, hybm, hyai, hybi, P0)')
+    i.add_argument('--date', required=True, help='YYYY-MM-DD')
+    i.add_argument('--hour', required=True, type=int)
+    i.add_argument('--target', choices=TARGETS, default='eamxx')
+    i.add_argument('--horiz', choices=['bicubic', 'bilinear'], default='bicubic')
+    i.add_argument('--wind-tf-depth', type=float, default=15000.0,
+                   help='U/V: depth [Pa] over which the vertical lookup blends from terrain-following '
+                        '(at the surface) to pressure matching; 0 = pressure matching (default 15000). '
+                        'Increased per column to twice the depth of the model surface below the source '
+                        'surface where that is larger (deep valleys)')
+    i.add_argument('--no-snow-to-ice', dest='snow_to_ice', action='store_false',
+                   help='do not add snow (ERA5/IFS cswc) to cloud ice')
+    i.add_argument('--chunk', type=int, default=1_000_000, help='columns per work unit')
+    i.add_argument('--ref-pl', help='pressure-level file with z (ERA5) or H (MERRA-2) at 500 hPa, '
+                   'for the hydrostatic check')
+    i.add_argument('--task', type=int, help='this task (default: SLURM_PROCID or 0)')
+    i.add_argument('--ntasks', type=int, help='number of tasks (default: SLURM_NTASKS or 1)')
+    i.add_argument('--force', action='store_true', help='start over if the output exists')
+    i.add_argument('--wait', type=float, default=1800.0,
+                   help='seconds to wait for task 0 to create the file, and for task 0 to wait on '
+                        'other tasks without progress (default 1800)')
+    i.add_argument('--no-check', dest='check', action='store_false',
+                   help='skip the check once every chunk is done')
+    i.add_argument('--nsample', type=int, default=20000, help='columns to sample in the check')
+    i.set_defaults(func=cmd_ic)
+
+    c = sp.add_parser('check', help='check sampled columns of an IC file')
+    c.add_argument('--out', required=True)
+    c.add_argument('--nsample', type=int, default=20000)
+    c.add_argument('--ref-pl', help='pressure-level file with z (ERA5) or H (MERRA-2) at 500 hPa '
+                   '(default: the one recorded when the file was made)')
+    c.set_defaults(func=cmd_check)
+    return p
+
+
+def main(argv=None):
+    p = parser()
+    a = p.parse_args(argv)
+    sys.exit(a.func(a, p))

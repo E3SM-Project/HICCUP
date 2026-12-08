@@ -1,0 +1,173 @@
+"""
+End-to-end tests of hiccup ic: one call creates, fills and checks the file;
+restart flags live in the file; several tasks give the same file as one.
+"""
+import json
+import os
+import subprocess
+import sys
+
+import netCDF4 as nc
+import numpy as np
+import pytest
+
+from hiccup import __version__, sources
+from hiccup.cli import main
+from hiccup.ic import make_config, make_ic
+from hiccup.writer import ColumnWriter
+
+from synthetic import make_era5_ml
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VERT = os.path.join(ROOT, 'files_vert', 'L80_for_E3SMv3.nc')
+TEST_DATA = os.path.join(ROOT, 'test_data')
+DATE, HOUR = '2011-05-19', 18
+FIELDS = ['T_mid', 'U', 'V', 'qv', 'qc', 'qi', 'o3_volume_mix_ratio', 'ps', 'phis']
+
+
+# --------------------------------------------------------------------------------------------------
+# Fixtures
+def make_topo(path, ncol=3000, seed=1):
+    """Random target columns with a smooth surface, as a topography file."""
+    rng = np.random.default_rng(seed)
+    lat = np.rad2deg(np.arcsin(rng.uniform(-1, 1, ncol)))
+    lon = rng.uniform(0, 360, ncol)
+    phis = 9.80616 * np.clip(2500 * np.exp(-((lat - 35) ** 2 + (lon - 85) ** 2) / 80.0)
+                             + 800 * np.sin(np.deg2rad(3 * lon)) ** 2, 0, None)
+    with nc.Dataset(path, 'w') as t:
+        t.createDimension('ncol_d', ncol)
+        for name, x in [('lat_d', lat), ('lon_d', lon), ('PHIS_d', phis)]:
+            t.createVariable(name, 'f8', ('ncol_d',))[:] = x
+    return path
+
+
+@pytest.fixture(scope='module')
+def inputs(tmp_path_factory):
+    d = tmp_path_factory.mktemp('inputs')
+    make_era5_ml(str(d / 'src'), DATE, HOUR, nlev=20, dlat=4.0)
+    return dict(src_dir=str(d / 'src'), topo=make_topo(str(d / 'topo.nc')))
+
+
+def config(inputs, **kw):
+    f = sources.find_files('era5-ml', inputs['src_dir'], DATE, HOUR)
+    args = dict(source='era5-ml', atm=f['atm'], sfc=f['sfc'], ab=f['ab'], topo=inputs['topo'],
+                vert=VERT, date=DATE, hour=HOUR, chunk=700)
+    args.update(kw)
+    return make_config(**args)
+
+
+def read(path, names=FIELDS):
+    with nc.Dataset(path) as o:
+        return {k: np.array(o[k][:]) for k in names}
+
+
+def quiet(s):
+    pass
+
+
+# --------------------------------------------------------------------------------------------------
+# Tests
+def test_find_files(inputs):
+    f = sources.find_files('era5-ml', inputs['src_dir'], DATE, HOUR)
+    assert f['atm'].endswith('ERA5.ml.2011-05-19.18.3d.nc') and f['ab'].endswith('.ab.txt')
+    assert f['ref'] is None
+    assert sources.find_files('era5-ml', inputs['src_dir'], DATE, 0)['atm'] is None
+
+
+def test_one_call_creates_fills_checks(inputs, tmp_path):
+    out = str(tmp_path / 'ic.nc')
+    assert make_ic(out, config(inputs), task=0, ntasks=1, log=quiet) == 0
+    assert not os.path.exists(out + '.partial')
+    with nc.Dataset(out) as o:
+        assert o.data_model == 'NETCDF3_64BIT_DATA'
+        assert o.hiccup_version == __version__
+        assert o.surface_adjust_method == 'surface-adjust v1'
+        assert o.horizontal_interpolation == 'bicubic' and o.wind_tf_depth == 15000.0
+        assert json.loads(o.hiccup_config)['source'] == 'era5-ml'
+        assert np.all(o['chunk_done'][:] == 1) and o['chunk_done'].size == 5
+        assert nc.chartostring(o['check_status'][:]) == 'passed'
+        assert 'CHECK PASSED' in str(nc.chartostring(o['check_report'][:]))
+        assert np.all(np.isfinite(o['T_mid'][:])) and o['T_mid'].shape == (1, 3000, 80)
+        with nc.Dataset(inputs['topo']) as t:
+            assert np.array_equal(o['phis'][0], t['PHIS_d'][:])
+
+
+def test_restart_redoes_only_missing_chunks(inputs, tmp_path):
+    out = str(tmp_path / 'ic.nc')
+    cfg = config(inputs)
+    make_ic(out, cfg, task=0, ntasks=1, log=quiet)
+    ref = read(out)
+    # simulate a crash in chunk 2: flag cleared, its data garbage
+    w = ColumnWriter(out)
+    w.write('T_mid', 1400, np.full((700, 80), -1.0))
+    w.write('ps', 1400, np.zeros(700))
+    flags = w.read_flags('chunk_done')
+    w.close()
+    with nc.Dataset(out, 'r+') as o:
+        o['chunk_done'][2] = 0
+    logs = []
+    assert make_ic(out, cfg, task=0, ntasks=1, log=logs.append) == 0
+    assert flags == [1] * 5
+    assert any('5 chunks, 1 to do' in s for s in logs)
+    new = read(out)
+    assert all(np.array_equal(ref[k], new[k]) for k in FIELDS)
+    # nothing left: a third call only checks
+    logs = []
+    assert make_ic(out, cfg, task=0, ntasks=1, log=logs.append) == 0
+    assert any('0 to do' in s for s in logs) and not any('source loaded' in s for s in logs)
+
+
+def test_rerun_with_other_settings_refused(inputs, tmp_path):
+    out = str(tmp_path / 'ic.nc')
+    make_ic(out, config(inputs), task=0, ntasks=1, check=False, log=quiet)
+    with pytest.raises(ValueError, match='horiz'):
+        make_ic(out, config(inputs, horiz='bilinear'), task=0, ntasks=1, log=quiet)
+    assert make_ic(out, config(inputs, horiz='bilinear'), task=0, ntasks=1, force=True,
+                   log=quiet) == 0
+    with nc.Dataset(out) as o:
+        assert o.horizontal_interpolation == 'bilinear'
+
+
+def test_two_tasks_match_one(inputs, tmp_path):
+    one = str(tmp_path / 'one.nc')
+    make_ic(one, config(inputs), task=0, ntasks=1, log=quiet)
+    two = str(tmp_path / 'two.nc')
+    cmd = [sys.executable, '-m', 'hiccup', 'ic', '--out', two, '--source', 'era5-ml',
+           '--src-dir', inputs['src_dir'], '--topo', inputs['topo'], '--vert', VERT,
+           '--date', DATE, '--hour', str(HOUR), '--chunk', '700', '--ntasks', '2']
+    env = {k: v for k, v in os.environ.items() if not k.startswith('SLURM_')}
+    # task 1 starts first, so it has to wait for task 0 to create the file
+    p1 = subprocess.Popen(cmd + ['--task', '1'], env=env, stdout=subprocess.PIPE, text=True)
+    p0 = subprocess.Popen(cmd + ['--task', '0'], env=env, stdout=subprocess.PIPE, text=True)
+    out0, out1 = p0.communicate(timeout=600)[0], p1.communicate(timeout=600)[0]
+    assert p0.returncode == 0 and p1.returncode == 0, out0 + out1
+    assert 'task 1/2: 5 chunks' not in out1 and 'task 1/2: 2 chunks, 2 to do' in out1
+    assert 'CHECK PASSED' in out0 and 'CHECK' not in out1
+    a, b = read(one), read(two)
+    assert all(np.array_equal(a[k], b[k]) for k in FIELDS)
+
+
+def test_cli_check(inputs, tmp_path):
+    out = str(tmp_path / 'ic.nc')
+    make_ic(out, config(inputs), task=0, ntasks=1, check=False, log=quiet)
+    with nc.Dataset(out) as o:
+        assert nc.chartostring(o['check_status'][:]) == 'pending'
+    with pytest.raises(SystemExit) as e:
+        main(['check', '--out', out, '--nsample', '500'])
+    assert e.value.code == 0
+    with nc.Dataset(out) as o:
+        assert nc.chartostring(o['check_status'][:]) == 'passed'
+
+
+def test_era5_pressure_levels_with_z500(tmp_path):
+    """Real ERA5 pressure-level test data on ne30, with the hydrostatic check."""
+    atm = os.path.join(TEST_DATA, 'HICCUP_TEST.ERA5.atm.low-res.nc')
+    sfc = os.path.join(TEST_DATA, 'HICCUP_TEST.ERA5.sfc.low-res.nc')
+    topo = os.path.join(TEST_DATA, 'USGS-topo_ne30-np4_smoothedx6t_20260403.nc')
+    out = str(tmp_path / 'ic.nc')
+    cfg = make_config(source='era5-pl', atm=atm, sfc=sfc, topo=topo, vert=VERT,
+                      date='2008-10-05', hour=0, ref=atm)
+    lines = []
+    assert make_ic(out, cfg, task=0, ntasks=1, log=lines.append) == 0
+    z = [s for s in lines if 'z500' in s][0]
+    assert 'columns with ps > 700 hPa' in z
