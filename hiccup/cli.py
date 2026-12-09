@@ -5,6 +5,7 @@ Command line interface.
                 same way on one process or under srun with one task per node;
                 rerun it to resume
   hiccup sstice SST and sea-ice file for the data ocean, from NOAA OISST or ERA5
+  hiccup get    download ERA5 model-level analyses (CDS) or NOAA OISST
   hiccup check  check sampled columns of an IC file again
 """
 import argparse
@@ -81,6 +82,28 @@ def cmd_sstice(a, p):
 
 
 # --------------------------------------------------------------------------------------------------
+# hiccup get
+def cmd_get(a, p):
+    import datetime
+
+    from hiccup import get
+    log = lambda s: print(s, flush=True)
+    if a.what == 'noaa-oisst':
+        get.noaa_oisst(a.dir, a.year, log)
+        return 0
+    if a.action == 'submit':
+        if a.date is None or a.hour is None:
+            p.error('submit needs --date and --hour')
+        try:
+            datetime.date.fromisoformat(a.date)
+        except ValueError:
+            p.error(f'--date {a.date}: use YYYY-MM-DD')
+        if not 0 <= a.hour <= 23:
+            p.error('--hour must be 0-23')
+    return get.era5_ml(a.action, a.dir, a.date, a.hour, a.grid, log=log)
+
+
+# --------------------------------------------------------------------------------------------------
 # Parser
 def parser():
     p = argparse.ArgumentParser(prog='hiccup', description=__doc__,
@@ -145,6 +168,23 @@ def parser():
     s.add_argument('--hour', type=int, help='era5: analysis hour (NOAA is daily)')
     s.add_argument('--res', type=float, default=1.0, help='output grid spacing [deg] (default 1)')
     s.set_defaults(func=cmd_sstice)
+
+    g = sp.add_parser('get', help='download source data (ERA5 model levels, NOAA OISST)',
+                      description='Download source data, named as hiccup ic --src-dir and '
+                                  'hiccup sstice expect.')
+    gs = g.add_subparsers(dest='what', required=True)
+    e = gs.add_parser('era5-ml', help='ERA5 on model levels from CDS (submit, then download)')
+    e.add_argument('action', choices=['submit', 'status', 'download'],
+                   help='submit a request; show the status of recorded requests; download '
+                        'finished ones and convert them to netCDF')
+    e.add_argument('--dir', required=True, help='download directory (holds cds_requests.json)')
+    e.add_argument('--date', help='YYYY-MM-DD (submit)')
+    e.add_argument('--hour', type=int, help='analysis hour, 0-23 (submit)')
+    e.add_argument('--grid', default='0.25', help='grid spacing [deg] (default 0.25, native)')
+    n = gs.add_parser('noaa-oisst', help='NOAA OISST v2 daily SST and ice for one year')
+    n.add_argument('--dir', required=True)
+    n.add_argument('--year', type=int, required=True)
+    g.set_defaults(func=cmd_get)
 
     c = sp.add_parser('check', help='check sampled columns of an IC file')
     c.add_argument('--out', required=True)
