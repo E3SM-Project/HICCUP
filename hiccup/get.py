@@ -94,7 +94,8 @@ def era5_ml(action, d, date=None, hour=None, grid='0.25', client=None, log=print
         log(f'{target}: {rid} {r.status}')
         path = os.path.join(d, target)
         if action == 'download' and r.status == 'successful' and not os.path.exists(path):
-            r.download(path)
+            r.download(path + '.part')
+            os.replace(path + '.part', path)
             log(f'  -> {path}')
     if action == 'download':
         for target in ids:
@@ -124,9 +125,13 @@ def convert_grib(prefix, log=print):
     for part in ('3d', 'sfc'):
         nc_file = f'{prefix}.{part}.nc'
         if not os.path.exists(nc_file):
-            # -D NC_FLOAT: no packing (packed shorts lose precision); -k 3: netCDF-4
-            run('grib_to_netcdf', '-D', 'NC_FLOAT', '-k', '3', '-o', nc_file,
-                f'{prefix}.{part}.grib')
+            # -D NC_FLOAT: no packing (packed shorts lose precision); -k 3: netCDF-4.
+            # Written under a temporary name, so a failed run leaves nothing to skip.
+            tmp = nc_file + '.part'
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            run('grib_to_netcdf', '-D', 'NC_FLOAT', '-k', '3', '-o', tmp, f'{prefix}.{part}.grib')
+            os.replace(tmp, nc_file)
             log(f'  -> {nc_file}')
     ab_file = f'{prefix}.ab.txt'
     if not os.path.exists(ab_file):
@@ -136,7 +141,8 @@ def convert_grib(prefix, log=print):
                 f.write('print "[pv%.15g!1]";\n')
             run('grib_copy', '-w', 'count=1', f'{prefix}.3d.grib', first)
             pv = [float(x) for x in run('grib_filter', rules, first).split()]
-        write_ab(pv, ab_file)
+        write_ab(pv, ab_file + '.part')
+        os.replace(ab_file + '.part', ab_file)
         log(f'  -> {ab_file} ({len(pv) // 2 - 1} levels)')
     return True
 

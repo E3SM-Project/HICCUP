@@ -182,6 +182,42 @@ def test_refusals(ics, tmp_path):
     with pytest.raises(ValueError, match='not on the --topo grid'):
         make_ic(str(tmp_path / 'c.nc'), ic_config(ics, other), task=0, ntasks=1, log=quiet)
 
+    # a --src-topo with the same number of columns in another order
+    shuffled = str(tmp_path / 'shuffled.nc')
+    shutil.copy(ics['inputs']['topo'], shuffled)
+    with nc.Dataset(shuffled, 'a') as t:
+        for v in ('lat_d', 'lon_d', 'PHIS_d'):
+            t[v][:] = t[v][:][::-1]
+    with pytest.raises(ValueError, match='--src-topo is not on the --topo grid'):
+        make_ic(str(tmp_path / 'd.nc'), ic_config(ics, ics['eamxx'], src_topo=shuffled),
+                task=0, ntasks=1, log=quiet)
+
+    # missing values in the source
+    holes = str(tmp_path / 'holes.nc')
+    shutil.copy(ics['extra'], holes)
+    with nc.Dataset(holes, 'a') as f:
+        f['tke'][0, 10, 3] = 9.96921e36                # default float fill value
+    with pytest.raises(ValueError, match='tke'):
+        make_ic(str(tmp_path / 'e.nc'), ic_config(ics, holes), task=0, ntasks=1, log=quiet)
+
+    with pytest.raises(ValueError, match='February 29'):
+        ic_config(ics, ics['eamxx'], date='2012-02-29')
+
+
+def test_float32_coordinates_accepted(ics, tmp_path):
+    """An IC that stores lat, lon in float32 is still on the --topo grid."""
+    f32 = str(tmp_path / 'f32.nc')
+    with nc.Dataset(ics['eamxx']) as a, nc.Dataset(f32, 'w', format='NETCDF4') as b:
+        for d in a.dimensions.values():
+            b.createDimension(d.name, None if d.isunlimited() else len(d))
+        b.setncatts({k: a.getncattr(k) for k in a.ncattrs()})
+        for name, v in a.variables.items():
+            dt = 'f4' if name in ('lat', 'lon') else v.dtype
+            w = b.createVariable(name, dt, v.dimensions)
+            w[:] = v[:]
+    out = str(tmp_path / 'g.nc')
+    assert make_ic(out, ic_config(ics, f32), task=0, ntasks=1, log=quiet) == 0
+
 
 # --------------------------------------------------------------------------------------------------
 # Horizontal-only from reanalysis

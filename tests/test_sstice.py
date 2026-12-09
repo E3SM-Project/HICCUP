@@ -7,6 +7,8 @@ import os
 import netCDF4 as nc
 import numpy as np
 
+import pytest
+
 from hiccup.cli import main
 from hiccup.sstice import cell_edges, fill_land, overlap_lat, overlap_lon, remap
 
@@ -69,3 +71,9 @@ def test_noaa_and_era5(tmp_path):
         w = np.cos(np.deg2rad(x['lat'][:]))[:, None]
         ia, ib = (x['ice_cov'][0] * w).sum(), (y['ice_cov'][0] * w).sum()
         assert abs(ia / ib - 1) < 0.3
+
+
+def test_leap_day_refused(tmp_path):
+    from hiccup.sstice import make_sstice
+    with pytest.raises(ValueError, match='February 29'):
+        make_sstice(str(tmp_path / 'x.nc'), 'noaa', '2008-02-29', **NOAA)

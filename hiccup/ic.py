@@ -74,7 +74,10 @@ def make_config(target='eamxx', source=None, atm=None, sfc=None, ab=None, topo=N
 
 
 def validate_config(cfg):
-    """Refuse combinations of source, --horiz and --vert that make no sense."""
+    """Refuse combinations of source, --horiz and --vert that make no sense, and
+    February 29 (the output time is on E3SM's noleap calendar)."""
+    if cfg['date'] and cfg['date'][5:] == '02-29':
+        raise ValueError('E3SM runs on a noleap calendar, which has no February 29')
     src, horiz, vert = cfg['source'], cfg['horiz'], cfg['vert']
     if horiz == 'none' and vert == 'same':
         raise ValueError('--horiz none with --vert same would only copy the source')
@@ -417,19 +420,22 @@ def run_chunks(out, cfg, task, ntasks, log):
     return len(todo)
 
 
-def same_columns(ic, c0, c1, lat, lon, tol=1.0e-5):
+def same_columns(ic, c0, c1, lat, lon, tol=1.0e-4):
     """With --horiz none the source columns must be the target columns: compare
-    the IC's own coordinates, where it has them, with lat_d, lon_d."""
-    slat, slon = ic.lat_lon(c0, c1)
-    if slat is None:
-        return
-    dlon = np.abs((slon - lon + 180.0) % 360.0 - 180.0)
-    bad = (np.abs(slat - lat) > tol) | ((dlon > tol) & (np.abs(lat) < 90.0 - tol))
-    if bad.any():
-        k = int(np.argmax(bad))
-        raise ValueError(f'--horiz none: source column {c0 + k} is at ({slat[k]:.6f}, '
-                         f'{slon[k]:.6f}), the target at ({lat[k]:.6f}, {lon[k]:.6f}); the IC is '
-                         'not on the --topo grid')
+    the IC's own coordinates, where it has them, and those of --src-topo, if
+    given, with lat_d, lon_d. tol [deg] allows for coordinates stored in
+    float32."""
+    for what, (slat, slon) in (('the IC', ic.lat_lon(c0, c1)),
+                               ('--src-topo', ic.topo_lat_lon(c0, c1))):
+        if slat is None:
+            continue
+        dlon = np.abs((slon - lon + 180.0) % 360.0 - 180.0)
+        bad = (np.abs(slat - lat) > tol) | ((dlon > tol) & (np.abs(lat) < 90.0 - tol))
+        if bad.any():
+            k = int(np.argmax(bad))
+            raise ValueError(f'--horiz none: column {c0 + k} of {what} is at ({slat[k]:.6f}, '
+                             f'{slon[k]:.6f}), the target at ({lat[k]:.6f}, {lon[k]:.6f}); '
+                             f'{what} is not on the --topo grid')
 
 
 def wait_for_chunks(out, wait, log):

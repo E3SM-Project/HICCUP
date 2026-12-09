@@ -86,7 +86,6 @@ class ICColumns:
     def __init__(self, path, src_topo=None, carry_extras=True):
         self.path = path
         self.ds = nc.Dataset(path)
-        self.ds.set_auto_mask(False)
         ds = self.ds
         self.model = model_of(ds)
         self.names = CORE[self.model]
@@ -137,15 +136,33 @@ class ICColumns:
             self.topo.close()
 
     def _read(self, name, c0, c1):
-        """Columns c0:c1 of a (time,) ncol [x lev] field as float64 [ncol(, lev)]."""
+        """Columns c0:c1 of a (time,) ncol [x lev] field as float64 [ncol(, lev)].
+        Missing (masked or fill) values are refused."""
         var = self.ds[name]
         d = list(var.dimensions)
         sl = tuple(0 if x == 'time' else slice(c0, c1) if x == 'ncol' else slice(None) for x in d)
-        a = np.asarray(var[sl], np.float64)
+        a = self._values(var, sl, name, c0, c1)
         rest = [x for x in d if x != 'time']
         if rest[0] != 'ncol':
             a = a.T
         return np.ascontiguousarray(a)
+
+    @staticmethod
+    def _values(var, sl, name, c0, c1):
+        a = var[sl]
+        if np.ma.is_masked(a):
+            raise ValueError(f'{name}: missing values in columns {c0}:{c1}')
+        a = np.asarray(np.ma.getdata(a), np.float64)
+        if not np.isfinite(a).all() or (np.abs(a) > 1.0e30).any():
+            raise ValueError(f'{name}: non-finite or fill values in columns {c0}:{c1}')
+        return a
+
+    def topo_lat_lon(self, c0, c1):
+        """Coordinates of the --src-topo columns, if one was given."""
+        if self.topo is None:
+            return None, None
+        return (np.asarray(self.topo['lat_d'][c0:c1], np.float64),
+                np.asarray(self.topo['lon_d'][c0:c1], np.float64))
 
     def lat_lon(self, c0, c1):
         """Source column coordinates (degrees), when the file has them."""
@@ -163,7 +180,7 @@ class ICColumns:
             var = self.ds[WINDS]
             sl = tuple(0 if x == 'time' else slice(c0, c1) if x == 'ncol' else slice(None)
                        for x in var.dimensions)
-            w = np.asarray(var[sl], np.float64)
+            w = self._values(var, sl, WINDS, c0, c1)
             dd = [x for x in var.dimensions if x != 'time']
             w = np.moveaxis(w, [dd.index('ncol'), dd.index('dim2')], [0, 1])
             out['u'], out['v'] = np.ascontiguousarray(w[:, 0]), np.ascontiguousarray(w[:, 1])
@@ -172,7 +189,7 @@ class ICColumns:
         if self.model == 'eamxx':
             out['o3'] = out['o3'] * (MWO3 / MWDRY)        # volume -> mass mixing ratio
         if self.topo is not None:
-            out['phis'] = np.asarray(self.topo['PHIS_d'][c0:c1], np.float64)
+            out['phis'] = self._values(self.topo['PHIS_d'], slice(c0, c1), 'PHIS_d', c0, c1)
         else:
             out['phis'] = self._read(n['phis'], c0, c1)
         for name, *_ in self.extras:
