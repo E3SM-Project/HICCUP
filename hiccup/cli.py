@@ -38,7 +38,7 @@ def cmd_ic(a, p):
                       ref=ref)
     log = lambda s: print(s, flush=True)
     return make_ic(a.out, cfg, task=a.task, ntasks=a.ntasks, force=a.force, wait=a.wait,
-                   check=a.check, nsample=a.nsample, log=log)
+                   check=a.check, nsample=a.nsample, log=log, stripe=a.stripe_count)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -102,6 +102,9 @@ def parser():
     i.add_argument('--no-check', dest='check', action='store_false',
                    help='skip the check once every chunk is done')
     i.add_argument('--nsample', type=int, default=20000, help='columns to sample in the check')
+    i.add_argument('--stripe-count', type=int, default=32,
+                   help='Lustre OSTs to stripe a new output file over, with 16 MiB stripes '
+                        '(default 32; 0 keeps the directory default; ignored off Lustre)')
     i.set_defaults(func=cmd_ic)
 
     c = sp.add_parser('check', help='check sampled columns of an IC file')

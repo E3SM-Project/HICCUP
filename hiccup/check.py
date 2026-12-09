@@ -56,9 +56,8 @@ def run_check(out, nsample=20000, ref_pl=None):
         cfg = json.loads(o.hiccup_config)
     target = get_target(cfg['target'], cfg['snow_to_ice'])
     names = target.names
-    w = ColumnWriter(out)
+    w = ColumnWriter(out, readonly=True)
     flags = np.array(w.read_flags('chunk_done'), bool)
-    w.close()
     chunk = cfg['chunk']
     lines.append(f'chunks: {flags.sum()}/{flags.size} done')
     ok = bool(flags.all())
@@ -72,8 +71,11 @@ def run_check(out, nsample=20000, ref_pl=None):
     if idx.size == 0:
         lines.append('no finished columns to sample')
         o.close()
+        w.close()
         return False, lines
-    get = lambda n: np.asarray(o[n][0, idx] if o[n].dimensions[0] == 'time' else o[n][idx], np.float64)
+    # one direct read per sampled column; going through the library costs
+    # minutes on a parallel file system
+    get = lambda n: np.asarray(w.read_columns(n, idx), np.float64)
     keys = ['t', 'u', 'v', 'qv', 'qc', 'qi', 'o3', 'ps', 'phis']
     d = {k: get(names[k]) for k in keys}
     d['lat'], d['lon'] = get('lat'), get('lon')
@@ -95,6 +97,7 @@ def run_check(out, nsample=20000, ref_pl=None):
     hyai, hybi = o['hyai'][:], o['hybi'][:]
     P0 = float(o['P0'][...])
     o.close()
+    w.close()
     pm = hyam[None, :] * P0 + hybm[None, :] * d['ps'][:, None]
     pi = hyai[None, :] * P0 + hybi[None, :] * d['ps'][:, None]
     qs = np.vectorize(qsat_liq)(d['t'], pm)
