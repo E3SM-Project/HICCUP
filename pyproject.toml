@@ -14,6 +14,7 @@ dependencies = ["numpy", "numba", "netCDF4"]
 
 [project.optional-dependencies]
 test = ["pytest"]
+get = ["ecmwf-datastores-client"]
 
 [project.scripts]
 hiccup = "hiccup.cli:main"

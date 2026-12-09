@@ -157,3 +157,28 @@ def column_kernel(is_ml, a_full, b_full, a_half, b_half,
         diag[c, 0] = (zs - phm) / G
         diag[c, 1] = removed
         diag[c, 2] = n
+
+
+# --------------------------------------------------------------------------------------------------
+# Other fields of an IC source
+@njit(parallel=True, cache=True)
+def interp_state(a_s, b_s, ps_s, f, a_t, b_t, ps_t, nonneg, out):
+    """Fields carried over from an IC source that are not tracers on full
+    levels: linear in ln p from source pressures a_s + b_s*ps_s to target
+    pressures a_t + b_t*ps_t, end values beyond the source levels; clipped at
+    0 if nonneg. Used for every field on interfaces and for non-tracer fields
+    on full levels."""
+    ncol = ps_s.size
+    ns = a_s.size
+    nt = a_t.size
+    for c in prange(ncol):
+        pn = np.empty(ns)
+        pt = np.empty(nt)
+        for k in range(ns):
+            pn[k] = max(a_s[k] + b_s[k] * ps_s[c], 1.0e-3)   # model top interface can be 0
+        for k in range(nt):
+            pt[k] = max(a_t[k] + b_t[k] * ps_t[c], 1.0e-3)
+        interp_lnp_any(pn, f[c], ns, pt, out[c])
+        if nonneg:
+            for k in range(nt):
+                out[c, k] = max(out[c, k], 0.0)

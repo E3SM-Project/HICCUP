@@ -4,6 +4,8 @@ Command line interface.
   hiccup ic     make an IC file: create, fill and check in one call. Run it the
                 same way on one process or under srun with one task per node;
                 rerun it to resume
+  hiccup sstice SST and sea-ice file for the data ocean, from NOAA OISST or ERA5
+  hiccup get    download ERA5 model-level analyses (CDS) or NOAA OISST
   hiccup check  check sampled columns of an IC file again
 """
 import argparse
@@ -18,6 +20,8 @@ from hiccup.targets import TARGETS
 # hiccup ic
 def cmd_ic(a, p):
     from hiccup.ic import make_config, make_ic
+    if a.source == 'ic' and a.src_dir:
+        p.error('--source ic takes the IC file with --atm, not --src-dir')
     found = sources.find_files(a.source, a.src_dir, a.date, a.hour) if a.src_dir else {}
     atm = a.atm or found.get('atm')
     sfc = a.sfc or found.get('sfc')
@@ -29,13 +33,16 @@ def cmd_ic(a, p):
     for opt in sources.needs(a.source):
         if not {'sfc': sfc, 'ab': ab}[opt]:
             p.error(f'--source {a.source} needs --{opt} (or a --src-dir that holds it)')
-    for f in [atm, sfc, ab, ref, a.topo, a.vert]:
-        if f and not os.path.isfile(f):
+    for f in [atm, sfc, ab, ref, a.topo, a.vert, a.src_topo]:
+        if f and f != 'same' and not os.path.isfile(f):
             p.error(f'missing input: {f}')
-    cfg = make_config(target=a.target, source=a.source, atm=atm, sfc=sfc, ab=ab, topo=a.topo,
-                      vert=a.vert, date=a.date, hour=a.hour, horiz=a.horiz,
-                      wind_tf_depth=a.wind_tf_depth, snow_to_ice=a.snow_to_ice, chunk=a.chunk,
-                      ref=ref)
+    try:
+        cfg = make_config(target=a.target, source=a.source, atm=atm, sfc=sfc, ab=ab, topo=a.topo,
+                          vert=a.vert, date=a.date, hour=a.hour, horiz=a.horiz,
+                          wind_tf_depth=a.wind_tf_depth, snow_to_ice=a.snow_to_ice, chunk=a.chunk,
+                          ref=ref, src_topo=a.src_topo)
+    except ValueError as e:
+        p.error(str(e))
     log = lambda s: print(s, flush=True)
     return make_ic(a.out, cfg, task=a.task, ntasks=a.ntasks, force=a.force, wait=a.wait,
                    check=a.check, nsample=a.nsample, log=log, stripe=a.stripe_count)
@@ -60,6 +67,45 @@ def cmd_check(a, p):
 
 
 # --------------------------------------------------------------------------------------------------
+# hiccup sstice
+def cmd_sstice(a, p):
+    from hiccup.sstice import make_sstice
+    if a.source == 'noaa' and not (a.sst and a.ice):
+        p.error('--source noaa needs --sst and --ice')
+    if a.source == 'era5' and not (a.sfc or a.sst):
+        p.error('--source era5 needs --sfc (a file with sst and siconc)')
+    if a.source == 'era5' and a.hour is None:
+        p.error('--source era5 needs --hour')
+    for f in (a.sst, a.ice, a.sfc):
+        if f and not os.path.isfile(f):
+            p.error(f'missing input: {f}')
+    return make_sstice(a.out, a.source, a.date, a.hour, sst=a.sst, ice=a.ice, sfc=a.sfc,
+                       res=a.res, log=lambda s: print(s, flush=True))
+
+
+# --------------------------------------------------------------------------------------------------
+# hiccup get
+def cmd_get(a, p):
+    import datetime
+
+    from hiccup import get
+    log = lambda s: print(s, flush=True)
+    if a.what == 'noaa-oisst':
+        get.noaa_oisst(a.dir, a.year, log)
+        return 0
+    if a.action == 'submit':
+        if a.date is None or a.hour is None:
+            p.error('submit needs --date and --hour')
+        try:
+            datetime.date.fromisoformat(a.date)
+        except ValueError:
+            p.error(f'--date {a.date}: use YYYY-MM-DD')
+        if not 0 <= a.hour <= 23:
+            p.error('--hour must be 0-23')
+    return get.era5_ml(a.action, a.dir, a.date, a.hour, a.grid, log=log)
+
+
+# --------------------------------------------------------------------------------------------------
 # Parser
 def parser():
     p = argparse.ArgumentParser(prog='hiccup', description=__doc__,
@@ -69,20 +115,25 @@ def parser():
 
     i = sp.add_parser('ic', help='make an IC file (create, fill, check; rerun to resume)')
     i.add_argument('--out', required=True, help='output IC file (CDF5)')
-    i.add_argument('--source', choices=sources.SOURCES, required=True,
-                   help='source and level type (model levels preferred)')
+    i.add_argument('--source', choices=sources.SOURCES + ['ic'], required=True,
+                   help='source and level type (model levels preferred); ic: an existing EAMxx '
+                        'or EAM IC file (--atm), on the target grid (--horiz none)')
     i.add_argument('--src-dir', help='directory with source files named as the download '
                    'scripts write them; --atm, --sfc, --ab, --ref-pl override single files')
-    i.add_argument('--atm', help='3D fields (netCDF); MERRA-2: the whole file')
+    i.add_argument('--atm', help='3D fields (netCDF); MERRA-2: the whole file; ic: the IC file')
     i.add_argument('--sfc', help='era5/ifs-ml: lnsp and z on level 1; era5-pl: sp and z')
     i.add_argument('--ab', help='era5/ifs-ml: half-level a [Pa] b (text, from GRIB pv)')
     i.add_argument('--topo', required=True, help='topography file with lat_d, lon_d, PHIS_d '
                    '(sets the target grid and column order)')
-    i.add_argument('--vert', required=True, help='vertical grid file (hyam, hybm, hyai, hybi, P0)')
+    i.add_argument('--vert', required=True, help='vertical grid file (hyam, hybm, hyai, hybi, P0), '
+                   'or "same" to keep the source\'s hybrid levels')
+    i.add_argument('--src-topo', help='ic: topography file (PHIS_d) the source IC was made for; '
+                   'required unless HICCUP 2 made the IC')
     i.add_argument('--date', required=True, help='YYYY-MM-DD')
     i.add_argument('--hour', required=True, type=int)
     i.add_argument('--target', choices=TARGETS, default='eamxx')
-    i.add_argument('--horiz', choices=['bicubic', 'bilinear'], default='bicubic')
+    i.add_argument('--horiz', choices=['bicubic', 'bilinear', 'none'], default='bicubic',
+                   help='horizontal interpolation; none: the source is an IC on the target grid')
     i.add_argument('--wind-tf-depth', type=float, default=15000.0,
                    help='U/V: depth [Pa] over which the vertical lookup blends from terrain-following '
                         '(at the surface) to pressure matching; 0 = pressure matching (default 15000). '
@@ -106,6 +157,36 @@ def parser():
                    help='Lustre OSTs to stripe a new output file over, with 16 MiB stripes '
                         '(default 32; 0 keeps the directory default; ignored off Lustre)')
     i.set_defaults(func=cmd_ic)
+
+    s = sp.add_parser('sstice', help='SST and sea-ice file for the data ocean (docn)')
+    s.add_argument('--out', required=True, help='output file (netCDF4)')
+    s.add_argument('--source', choices=['noaa', 'era5'], required=True,
+                   help='noaa: OISST v2 daily (sst.day.mean.YYYY.nc, icec.day.mean.YYYY.nc); '
+                        'era5: a surface file with sst and siconc')
+    s.add_argument('--sst', help='noaa: the sst file')
+    s.add_argument('--ice', help='noaa: the icec file')
+    s.add_argument('--sfc', help='era5: file with sst and siconc')
+    s.add_argument('--date', required=True, help='YYYY-MM-DD')
+    s.add_argument('--hour', type=int, help='era5: analysis hour (NOAA is daily)')
+    s.add_argument('--res', type=float, default=1.0, help='output grid spacing [deg] (default 1)')
+    s.set_defaults(func=cmd_sstice)
+
+    g = sp.add_parser('get', help='download source data (ERA5 model levels, NOAA OISST)',
+                      description='Download source data, named as hiccup ic --src-dir and '
+                                  'hiccup sstice expect.')
+    gs = g.add_subparsers(dest='what', required=True)
+    e = gs.add_parser('era5-ml', help='ERA5 on model levels from CDS (submit, then download)')
+    e.add_argument('action', choices=['submit', 'status', 'download'],
+                   help='submit a request; show the status of recorded requests; download '
+                        'finished ones and convert them to netCDF')
+    e.add_argument('--dir', required=True, help='download directory (holds cds_requests.json)')
+    e.add_argument('--date', help='YYYY-MM-DD (submit)')
+    e.add_argument('--hour', type=int, help='analysis hour, 0-23 (submit)')
+    e.add_argument('--grid', default='0.25', help='grid spacing [deg] (default 0.25, native)')
+    n = gs.add_parser('noaa-oisst', help='NOAA OISST v2 daily SST and ice for one year')
+    n.add_argument('--dir', required=True)
+    n.add_argument('--year', type=int, required=True)
+    g.set_defaults(func=cmd_get)
 
     c = sp.add_parser('check', help='check sampled columns of an IC file')
     c.add_argument('--out', required=True)

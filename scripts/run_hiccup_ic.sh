@@ -26,6 +26,7 @@
 # Optional:
 #   GRID      grid label for the output name (default: TOPO basename)
 #   HORIZ     bicubic (default) or bilinear
+#   TARGET    eamxx (default) or eam
 #   TAG       output name suffix (default: today, YYYYMMDD)
 #   OUT       full output path (overrides WORK/GRID/TAG naming)
 #   IC_ARGS   extra hiccup ic options, e.g. "--no-snow-to-ice --wind-tf-depth 0 --ref-pl FILE"
@@ -42,9 +43,10 @@ for v in SOURCE DATE HOUR TOPO VERT SRC_DIR WORK; do need $v; done
 
 hour=$(printf %02d $((10#${HOUR})))
 horiz=${HORIZ:-bicubic}
+target=${TARGET:-eamxx}
 grid=${GRID:-$(basename ${TOPO} .nc)}
 tag=${TAG:-$(date +%Y%m%d)}
-out=${OUT:-${WORK}/eamxx_ic.${SOURCE}.${DATE}.${hour}.${grid}.$(basename ${VERT} .nc).${horiz}.${tag}.nc}
+out=${OUT:-${WORK}/${target}_ic.${SOURCE}.${DATE}.${hour}.${grid}.$(basename ${VERT} .nc).${horiz}.${tag}.nc}
 
 env_setup=${ENV_SETUP-/global/common/software/e3sm/anaconda_envs/load_latest_e3sm_unified_pm-cpu.sh}
 [[ -n ${env_setup} ]] && source ${env_setup}
@@ -58,4 +60,5 @@ mkdir -p $(dirname ${out})
 # hiccup ic stripes the new output over 32 Lustre OSTs itself (--stripe-count in IC_ARGS)
 
 time srun --cpu-bind=none hiccup ic --out ${out} --source ${SOURCE} --src-dir ${SRC_DIR} \
-    --topo ${TOPO} --vert ${VERT} --date ${DATE} --hour ${hour} --horiz ${horiz} ${IC_ARGS}
+    --topo ${TOPO} --vert ${VERT} --date ${DATE} --hour ${hour} --horiz ${horiz} \
+    --target ${target} ${IC_ARGS}

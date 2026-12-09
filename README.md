@@ -1,12 +1,12 @@
 # HICCUP 2.0
 
-HICCUP (Hindcast Initial Condition Creation Utility/Processor) makes E3SM atmosphere initial conditions from reanalysis.
+HICCUP (Hindcast Initial Condition Creation Utility/Processor) makes E3SM atmosphere initial conditions, for EAMxx or EAM, from reanalysis or from an existing IC, plus the SST and sea-ice file for the data ocean.
 
 HICCUP 1.x built each IC as a chain of whole-file steps: a precomputed map file, then one temporary file per variable, rewritten at every stage. On the CONUS RRM grids that took most of a day on one node, wrote several times the size of the final file to disk, and could not restart. Version 2.0 is a rewrite around Ben Hillman's [eamxx-reanalysis-ic](https://github.com/brhillman/eamxx-reanalysis-ic). It reads the source once, then interpolates, adjusts and writes each block of columns in one pass, so there are no map files, no NCO or TempestRemap, and no temporary files. Ben's numerical kernels are used as they stand, and his comparison of the method with HICCUP 1.x is in his repository's `docs/`.
 
 HICCUP 1.x stays available at the `v1.1.0` tag and on the `maint/v1` branch, which is also where nudging data, CAMS chemistry and perturbed ensembles live.
 
-This branch is phase 2 of the rewrite: EAMxx output from ERA5, IFS or MERRA-2. EAM output, horizontal-only and vertical-only runs, SST and sea ice, downloads through `hiccup get`, and IC-to-IC remapping are still to come.
+This branch has phases 2 to 4 of the rewrite: EAMxx and EAM output from ERA5, IFS or MERRA-2, vertical-only runs from an existing IC, horizontal-only runs that keep the source levels, `hiccup sstice` and `hiccup get`. Remapping an IC to another grid (IC to IC horizontal remap) is still to come.
 
 ## Install
 
@@ -43,7 +43,7 @@ The check covers completeness, finite values and ranges, non-negative moisture a
 
 | `--source` | Data | Files (`--src-dir` finds them by these names) | How to get them |
 |---|---|---|---|
-| `era5-ml` | ERA5, 137 hybrid levels | `ERA5.ml.<date>.<hh>.{3d.nc,sfc.nc,ab.txt}` | `scripts/request_era5_ml.py`, then `scripts/grib_to_nc.sh` |
+| `era5-ml` | ERA5, 137 hybrid levels | `ERA5.ml.<date>.<hh>.{3d.nc,sfc.nc,ab.txt}` | `hiccup get era5-ml` |
 | `ifs-ml` | IFS operational analysis, 91 or 137 levels | `IFS.ml.<date>.<hh>.{3d.nc,sfc.nc,ab.txt}` | `scripts/request_ifs_ml.py` (MARS access), then `scripts/grib_to_nc.sh` |
 | `merra2-ml` | MERRA-2 `inst3_3d_asm_Nv`, 72 levels | `MERRA2_*.inst3_3d_asm_Nv.<yyyymmdd>.nc4` | `scripts/download_merra2_nv.sh` |
 | `era5-pl` | ERA5, 37 pressure levels | `ERA5.{atm,sfc}.<date>.<hh>.nc` | CDS |
@@ -52,6 +52,57 @@ The check covers completeness, finite values and ranges, non-negative moisture a
 `--atm`, `--sfc` and `--ab` name files directly instead. Use model levels when you can. With pressure-level input, levels that are underground at neighbouring source points leak into the horizontal interpolation near steep terrain, and the source column is already tens of meters off its own analysed 500 hPa height over the big mountain ranges before any adjustment.
 
 The target grid comes from a topography file with `lat_d`, `lon_d` and `PHIS_d`, and the output columns follow its `ncol_d` order. The target levels come from a vertical grid file with `hyam`, `hybm`, `hyai`, `hybi` (and optionally `P0`), such as those in `files_vert/`.
+
+### EAM output
+
+`--target eam` writes an EAM v3 IC: `T`, `U`, `V`, `Q`, `CLDLIQ`, `CLDICE`, `O3` (mass mixing ratio), `PS` and `PHIS`, laid out `(time, lev, ncol)`. It has no surface fields (`TS`, `TS1`-`TS4`, `ICEFRAC`, `SNOWHICE`), since EAM's IC readers never read them; the surface state comes from the coupler. `PHIS` is not read by EAM either, which takes it from the topography file, but it records the surface the IC was built for. The numbers are the same as for EAMxx: only the names, the layout and the ozone units differ.
+
+### Vertical-only and horizontal-only runs
+
+No mode flag is needed. `--horiz` and `--vert` each say what changes, and either can say "nothing":
+
+| Run | `--horiz` | `--vert` | Typical use |
+|---|---|---|---|
+| Full remap | `bicubic` (default) or `bilinear` | levels file | Reanalysis to a model IC |
+| Horizontal only | `bicubic` or `bilinear` | `same` | Reanalysis on its own model levels |
+| Vertical only | `none` | levels file | An IC moved from L80 to L128 on the same grid |
+
+A vertical-only run reads an existing EAMxx or EAM IC (`--source ic --atm IC.nc`) that is on the `--topo` grid. The surface adjustment still runs: with `--src-topo` the same file as `--topo`, ps is unchanged, and with a different smoothing of the same grid, ps moves to the new surface. `--src-topo` is the topography file the source IC was made for; it can be left out only for ICs that HICCUP 2 made, whose `phis` is `PHIS_d`. (A HICCUP 1.x IC's `phis` is the remapped reanalysis surface, up to 2 km off.)
+
+```bash
+hiccup ic --source ic --atm IC_L80.nc --src-topo topo.nc --topo topo.nc \
+          --horiz none --vert files_vert/L128_for_E3SMv4_c20260820.nc \
+          --date 2011-05-19 --hour 18 --out IC_L128.nc
+```
+
+Fields beyond T, U, V, q, condensate and ozone, such as P3 number concentrations, rime or TKE in a spun-up EAMxx state, are carried over when the source and target are the same model: every `(ncol, lev)` and `(ncol, ilev)` field, mixing ratios and number concentrations (units kg/kg, 1/kg, #/kg, mol/mol) through the mass-conserving remap, everything else linear in ln p. Fields that describe the levels themselves (`p_mid`, `pseudo_density`, `z_int` and the like) are dropped, since they follow from the new ps and levels. The date in the IC (`date`, `datesec`) must match `--date` and `--hour`.
+
+`--vert same` keeps the source's hybrid levels (ERA5/IFS model levels, MERRA-2 model levels, or an IC's). `--horiz none --vert same` is refused, since it would only copy the file.
+
+## SST and sea ice
+
+`hiccup sstice` writes the SST and sea-ice file for the data ocean on a 1 degree grid (`--res` for another spacing), with `SST_cpl` [deg C] and `ice_cov` [fraction] as HICCUP 1.x did. It is pure numpy: each target cell is the area-weighted mean of the valid source cells it overlaps, SST over land is filled linearly in longitude and then from the nearest latitude row, and missing ice is set to 0.
+
+```bash
+hiccup sstice --source noaa --sst sst.day.mean.2011.nc --ice icec.day.mean.2011.nc \
+              --date 2011-05-19 --out sstice.2011-05-19.nc
+hiccup sstice --source era5 --sfc ERA5.sfc.2011-05-19.18.nc --date 2011-05-19 --hour 18 \
+              --out sstice.2011-05-19.nc
+```
+
+## Getting the data
+
+```bash
+# ERA5 model levels from CDS: tape retrievals queue, so submit and download separately
+hiccup get era5-ml submit   --dir $SRC --date 2011-05-19 --hour 18
+hiccup get era5-ml status   --dir $SRC
+hiccup get era5-ml download --dir $SRC      # also converts to netCDF if ecCodes is on the PATH
+
+# NOAA OISST v2 daily SST and ice for a year
+hiccup get noaa-oisst --dir $SST --year 2011
+```
+
+`hiccup get era5-ml` needs `pip install './[get]'` (the `ecmwf-datastores-client` package) and a CDS key in `~/.cdsapirc`. The GRIB to netCDF conversion uses the ecCodes command-line tools, which E3SM-Unified provides; without them, `scripts/grib_to_nc.sh` does the same step later. IFS analyses need MARS access through `scripts/request_ifs_ml.py`.
 
 ## Method
 
@@ -76,7 +127,7 @@ pip install './[test]'
 python -m pytest -q
 ```
 
-The tests include Ben's analytic kernel tests, a regression test that pins the surface adjustment on a fixed set of columns, and end-to-end runs on synthetic model-level data and on the low-resolution ERA5 pressure-level data in `test_data/`.
+The tests include Ben's analytic kernel tests, a regression test that pins the surface adjustment on a fixed set of columns, and end-to-end runs on synthetic model-level data and on the low-resolution ERA5 pressure-level data in `test_data/`. A drift test compares the physical constants and the saturation formula with EAMxx's own source (from E3SM master on GitHub, or a local checkout named by `E3SM_ROOT`; it skips when neither is reachable).
 
 ## Credits
 

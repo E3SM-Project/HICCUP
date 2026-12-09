@@ -33,14 +33,19 @@ P0_DEFAULT = 1.0e5       # reference pressure when a vertical grid file has none
 
 # --------------------------------------------------------------------------------------------------
 # Saturation over liquid
+# Murphy & Koop (2005) eq. 10 coefficients, in the order of EAMxx's lq[] in
+# physics_saturation_impl.hpp
+MK_LIQ = (54.842763, 6763.22, 4.210, 0.000367, 0.0415, 218.8, 53.878, 1331.22, 9.44523, 0.014025)
+
 @njit(cache=True)
 def svp_liq(T):
     """Saturation vapour pressure over liquid [Pa], Murphy & Koop (2005)
     eq. 10, as in EAMxx MurphyKoop_svp (EAMxx's default)."""
+    c = MK_LIQ
     lt = math.log(T)
-    return math.exp(54.842763 - 6763.22 / T - 4.210 * lt + 0.000367 * T
-                    + math.tanh(0.0415 * (T - 218.8))
-                    * (53.878 - 1331.22 / T - 9.44523 * lt + 0.014025 * T))
+    return math.exp(c[0] - c[1] / T - c[2] * lt + c[3] * T
+                    + math.tanh(c[4] * (T - c[5]))
+                    * (c[6] - c[7] / T - c[8] * lt + c[9] * T))
 
 
 @njit(cache=True)
