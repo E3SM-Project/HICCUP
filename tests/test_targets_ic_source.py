@@ -59,7 +59,8 @@ def ic_config(ics, atm, vert=VERT, **kw):
 def test_level_first_columns_read_back(tmp_path):
     path = str(tmp_path / 'levfirst.nc')
     dims = [('time', 0), ('ncol', 1001), ('lev', 7), ('ilev', 8)]
-    variables = [('T', 'f4', ('time', 'lev', 'ncol'), {}), ('W', 'f8', ('time', 'ilev', 'ncol'), {}),
+    variables = [('T', 'f4', ('time', 'lev', 'ncol'), {}),
+                 ('W', 'f8', ('time', 'ilev', 'ncol'), {}),
                  ('PS', 'f8', ('time', 'ncol'), {})]
     create_cdf5(path, dims, variables, numrecs=1)
     rng = np.random.default_rng(0)

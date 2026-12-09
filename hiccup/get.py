@@ -125,7 +125,8 @@ def convert_grib(prefix, log=print):
         nc_file = f'{prefix}.{part}.nc'
         if not os.path.exists(nc_file):
             # -D NC_FLOAT: no packing (packed shorts lose precision); -k 3: netCDF-4
-            run('grib_to_netcdf', '-D', 'NC_FLOAT', '-k', '3', '-o', nc_file, f'{prefix}.{part}.grib')
+            run('grib_to_netcdf', '-D', 'NC_FLOAT', '-k', '3', '-o', nc_file,
+                f'{prefix}.{part}.grib')
             log(f'  -> {nc_file}')
     ab_file = f'{prefix}.ab.txt'
     if not os.path.exists(ab_file):

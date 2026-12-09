@@ -108,8 +108,9 @@ def _read_2d(path, names, date, hour):
         a = np.ma.filled(np.ma.asarray(v[it]).astype(np.float64), np.nan)
         while a.ndim > 2:
             a = a[0]
-        lat = next(np.asarray(d[n][:], np.float64) for n in ('lat', 'latitude') if n in d.variables)
-        lon = next(np.asarray(d[n][:], np.float64) for n in ('lon', 'longitude') if n in d.variables)
+        coord = lambda names: next(np.asarray(d[n][:], np.float64) for n in names
+                                   if n in d.variables)
+        lat, lon = coord(('lat', 'latitude')), coord(('lon', 'longitude'))
         units = getattr(v, 'units', '')
     a[np.abs(a) > 1.0e10] = np.nan
     return a, lat, lon, units

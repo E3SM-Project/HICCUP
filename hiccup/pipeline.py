@@ -161,11 +161,10 @@ def process_ic_columns(ic, cols, vert, phis, wind_tf_depth=15000.0):
     (end values beyond the source levels)."""
     tracers = [e for e in ic.extras if e[2] == 'tracer' and e[1] == 'lev']
     trc_s = np.stack([cols[f] for f in ('qc', 'qi', 'o3')] + [cols[e[0]] for e in tracers])
+    c = {k: np.ascontiguousarray(cols[k]) for k in ('t', 'qv', 'u', 'v')}
     out, diag, ps_src = column_step(True, ic.a_full, ic.b_full, ic.a_half, ic.b_half,
-                                    cols['ps'], cols['phis'], phis,
-                                    np.ascontiguousarray(cols['t']), np.ascontiguousarray(cols['qv']),
-                                    np.ascontiguousarray(cols['u']), np.ascontiguousarray(cols['v']),
-                                    np.ascontiguousarray(trc_s), vert, wind_tf_depth)
+                                    cols['ps'], cols['phis'], phis, c['t'], c['qv'], c['u'],
+                                    c['v'], np.ascontiguousarray(trc_s), vert, wind_tf_depth)
     for k, e in enumerate(tracers):
         out[e[0]] = out['tracers'][k]
     out.pop('tracers', None)

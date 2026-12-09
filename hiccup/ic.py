@@ -84,7 +84,8 @@ def validate_config(cfg):
         raise ValueError('--source ic works with --horiz none for now (vertical-only runs); '
                          'IC to IC horizontal remap is not in this version yet')
     if vert == 'same' and src not in HYBRID_SOURCES:
-        raise ValueError(f'--vert same needs a source on hybrid levels ({", ".join(HYBRID_SOURCES)})')
+        raise ValueError('--vert same needs a source on hybrid levels '
+                         f'({", ".join(HYBRID_SOURCES)})')
     if cfg.get('src_topo') and src != 'ic':
         raise ValueError('--src-topo is for --source ic')
 

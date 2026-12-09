@@ -108,12 +108,12 @@ class ICColumns:
         if src_topo:
             self.topo = nc.Dataset(src_topo)
             if len(self.topo.dimensions['ncol_d']) != self.ncol:
-                raise ValueError(f'--src-topo {src_topo} has {len(self.topo.dimensions["ncol_d"])} '
-                                 f'columns, the IC has {self.ncol}')
+                n = len(self.topo.dimensions['ncol_d'])
+                raise ValueError(f'--src-topo {src_topo} has {n} columns, the IC has {self.ncol}')
         elif 'surface_adjust_method' not in ds.ncattrs() or self.names['phis'] not in ds.variables:
-            raise ValueError(f'{path} was not made by HICCUP 2, so its {self.names["phis"]} may not '
-                             'be the surface the source run used: give that run\'s topography '
-                             'file with --src-topo')
+            raise ValueError(f'{path} was not made by HICCUP 2, so its {self.names["phis"]} may '
+                             'not be the surface the source run used: give that run\'s '
+                             'topography file with --src-topo')
 
         # extra fields
         core = set(self.names.values()) | {WINDS}
