@@ -33,8 +33,8 @@ srun -N 8 --ntasks-per-node=1 -c 256 hiccup ic <same arguments>
 
 What each task does:
 
-1. Task 0 creates the output if it does not exist (CDF5, header only, fill off), with the run settings in its global attributes. The other tasks wait for it. A rerun with different settings is refused unless `--force` is given.
-2. Each task reads the source into memory, then fills its share of column chunks (`--chunk`, 1M columns by default), skipping chunks already done. Each chunk is written straight into its byte range of the file, and then its flag in the `chunk_done` variable is set. Restart state lives in the output file, so there is nothing else to clean up.
+1. Task 0 creates the output if it does not exist, with the run settings in its global attributes. It writes the CDF5 header itself and sizes the file without writing any data, so this takes well under a second on any grid. On Lustre the new file is striped over 32 OSTs (`--stripe-count`). The other tasks wait for it. A rerun with different settings is refused unless `--force` is given.
+2. Each task reads the source into memory, then fills its share of column chunks (`--chunk`, 1M columns by default), skipping chunks already done. Each chunk is written straight into its byte range of the file by a background thread while the next chunk is computed, and then its flag in the `chunk_done` variable is set. Restart state lives in the output file, so there is nothing else to clean up.
 3. Once every chunk is done, task 0 checks sampled columns and writes the result into `check_status` and `check_report`, as well as the log. `hiccup check --out IC.nc` runs the check again.
 
 The check covers completeness, finite values and ranges, non-negative moisture and ozone, supersaturation, agreement of `phis` with the topography file, and hydrostatic consistency: the 500 hPa height recomputed from ps, T, qv and `PHIS_d`, against the source's analysed 500 hPa height. The last one needs a pressure-level file with ERA5 `z` or MERRA-2 `H` (`--ref-pl`, or found in `--src-dir`).

@@ -55,8 +55,7 @@ echo "hiccup: $(hiccup --version)  python: $(which python)"
 echo "out:    ${out}"
 
 mkdir -p $(dirname ${out})
-# Stripe new files across Lustre OSTs for parallel writes (no-op elsewhere)
-lfs setstripe -c 32 -S 16M $(dirname ${out}) 2>/dev/null || true
+# hiccup ic stripes the new output over 32 Lustre OSTs itself (--stripe-count in IC_ARGS)
 
 time srun --cpu-bind=none hiccup ic --out ${out} --source ${SOURCE} --src-dir ${SRC_DIR} \
     --topo ${TOPO} --vert ${VERT} --date ${DATE} --hour ${hour} --horiz ${horiz} ${IC_ARGS}

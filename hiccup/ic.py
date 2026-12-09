@@ -11,7 +11,9 @@ writes the result into the file (check_status, check_report) and the log.
 import datetime
 import json
 import os
+import shutil
 import subprocess
+import threading
 import time
 
 import netCDF4 as nc
@@ -22,7 +24,7 @@ from hiccup.check import run_check
 from hiccup.pipeline import load_source, load_vert, process_chunk
 from hiccup.surface import SURFACE_ADJUST_METHOD
 from hiccup.targets import get_target
-from hiccup.writer import ColumnWriter
+from hiccup.writer import ColumnWriter, create_cdf5
 
 # settings that define the IC: a rerun must use the same values
 CONFIG_KEYS = ['target', 'source', 'atm', 'sfc', 'ab', 'topo', 'vert', 'date', 'hour', 'horiz',
@@ -30,6 +32,7 @@ CONFIG_KEYS = ['target', 'source', 'atm', 'sfc', 'ab', 'topo', 'vert', 'date', '
 STATUS_LEN = 16
 REPORT_LEN = 8192
 POLL = 2.0   # seconds between checks while waiting on other tasks
+STRIPE_COUNT = 32   # Lustre OSTs for a new output file (0: directory default)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -90,86 +93,98 @@ def chunk_ranges(ncol, chunk):
 
 # --------------------------------------------------------------------------------------------------
 # Output file
-def create_output(out, cfg, run_id=''):
+def set_stripe(path, count, log=print):
+    """Create path as an empty file striped over count Lustre OSTs (16 MiB
+    stripes), so the tasks' writes spread over many servers. Does nothing
+    when count is 0, and leaves the directory default when lfs is missing or
+    the file system is not Lustre."""
+    if count == 0 or not shutil.which('lfs'):
+        return
+    r = subprocess.run(['lfs', 'setstripe', '-c', str(count), '-S', '16M', path],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        log(f'note: lfs setstripe -c {count} failed, using the directory default striping '
+            f'({r.stderr.strip()[:200]})')
+
+
+def create_output(out, cfg, run_id='', stripe=STRIPE_COUNT, log=print):
     """Write the header and the small variables of a new output file. The
-    file is built under a temporary name and renamed, so other tasks never
-    see a partial header."""
+    header is written directly (hiccup.writer.create_cdf5) and no column data
+    is written here: lat and lon go in with each chunk. The file is built
+    under a temporary name and renamed, so other tasks never see a partial
+    header."""
     target = get_target(cfg['target'], cfg['snow_to_ice'])
-    with nc.Dataset(cfg['topo']) as t, nc.Dataset(cfg['vert']) as v:
+    with nc.Dataset(cfg['topo']) as t:
         ncol = len(t.dimensions['ncol_d'])
+    with nc.Dataset(cfg['vert']) as v:
         nlev = len(v.dimensions['lev'])
-        init_time = datetime.datetime.strptime(f'{cfg["date"]} {cfg["hour"]}', '%Y-%m-%d %H')
-        nchunk = len(chunk_ranges(ncol, cfg['chunk']))
-        created = datetime.datetime.now().isoformat(timespec='seconds')
-        inputs = [f for f in (cfg['atm'], cfg['sfc'], cfg['ab'], cfg['topo'], cfg['vert']) if f]
+        coords = {k: np.asarray(v[k][:], np.float64)
+                  for k in ['hyam', 'hybm', 'hyai', 'hybi', 'lev', 'ilev']}
+        coord_names = {k: (v[k].long_name if 'long_name' in v[k].ncattrs() else k)
+                       for k in ['hyam', 'hybm', 'hyai', 'hybi']}
+        P0 = float(v['P0'][...]) if 'P0' in v.variables else 1.0e5
+    init_time = datetime.datetime.strptime(f'{cfg["date"]} {cfg["hour"]}', '%Y-%m-%d %H')
+    nchunk = len(chunk_ranges(ncol, cfg['chunk']))
+    created = datetime.datetime.now().isoformat(timespec='seconds')
+    inputs = [f for f in (cfg['atm'], cfg['sfc'], cfg['ab'], cfg['topo'], cfg['vert']) if f]
 
-        tmp = out + '.partial'
-        o = nc.Dataset(tmp, 'w', format='NETCDF3_64BIT_DATA')
-        o.set_fill_off()
-        o.createDimension('time', None)
-        o.createDimension('ncol', ncol)
-        o.createDimension('lev', nlev)
-        o.createDimension('ilev', nlev + 1)
-        o.createDimension('nchunk', nchunk)
-        o.createDimension('status_len', STATUS_LEN)
-        o.createDimension('report_len', REPORT_LEN)
+    dims = [('time', 0), ('ncol', ncol), ('lev', nlev), ('ilev', nlev + 1), ('nchunk', nchunk),
+            ('status_len', STATUS_LEN), ('report_len', REPORT_LEN)]
+    variables = []
 
-        def var(name, dt, dims, units, long_name):
-            x = o.createVariable(name, dt, dims)
-            x.units, x.long_name = units, long_name
-            return x
+    def var(name, dt, vdims, units, long_name, **extra):
+        variables.append((name, dt, vdims, dict(units=units, long_name=long_name, **extra)))
 
-        for name in target.fields_3d():
-            var(name, 'f4', ('time', 'ncol', 'lev'), *target.meta[name])
-        for key in ('ps', 'phis'):
-            name = target.names[key]
-            var(name, 'f8', ('time', 'ncol'), *target.meta[name])
-        var('lat', 'f8', ('ncol',), 'degrees_north', 'latitude')
-        var('lon', 'f8', ('ncol',), 'degrees_east', 'longitude')
-        for name, dim in [('hyam', 'lev'), ('hybm', 'lev'), ('hyai', 'ilev'), ('hybi', 'ilev')]:
-            var(name, 'f8', (dim,), '1',
-                v[name].long_name if 'long_name' in v[name].ncattrs() else name)
-        var('lev', 'f8', ('lev',), 'level', 'hybrid level at midpoints')
-        var('ilev', 'f8', ('ilev',), 'level', 'hybrid level at interfaces')
-        var('P0', 'f8', (), 'Pa', 'reference pressure')
-        tv = var('time', 'f8', ('time',), f'days since {init_time:%Y-%m-%d %H:%M:%S}', 'time')
-        tv.calendar = 'noleap'
-        var('date', 'i4', ('time',), '1', 'current date (YYYYMMDD)')
-        var('datesec', 'i4', ('time',), 's', 'current seconds of current date')
-        cd = var('chunk_done', 'i1', ('nchunk',), '1',
-                 'restart flag: 1 once the chunk of columns is written')
-        cd.chunk_size = np.int64(cfg['chunk'])
-        var('check_status', 'S1', ('status_len',), '1', 'result of hiccup check: pending, passed, failed')
-        var('check_report', 'S1', ('report_len',), '1', 'report of the last hiccup check')
+    for name in target.fields_3d():
+        var(name, 'f4', ('time', 'ncol', 'lev'), *target.meta[name])
+    for key in ('ps', 'phis'):
+        name = target.names[key]
+        var(name, 'f8', ('time', 'ncol'), *target.meta[name])
+    var('lat', 'f8', ('ncol',), 'degrees_north', 'latitude')
+    var('lon', 'f8', ('ncol',), 'degrees_east', 'longitude')
+    for name, dim in [('hyam', 'lev'), ('hybm', 'lev'), ('hyai', 'ilev'), ('hybi', 'ilev')]:
+        var(name, 'f8', (dim,), '1', coord_names[name])
+    var('lev', 'f8', ('lev',), 'level', 'hybrid level at midpoints')
+    var('ilev', 'f8', ('ilev',), 'level', 'hybrid level at interfaces')
+    var('P0', 'f8', (), 'Pa', 'reference pressure')
+    var('time', 'f8', ('time',), f'days since {init_time:%Y-%m-%d %H:%M:%S}', 'time',
+        calendar='noleap')
+    var('date', 'i4', ('time',), '1', 'current date (YYYYMMDD)')
+    var('datesec', 'i4', ('time',), 's', 'current seconds of current date')
+    var('chunk_done', 'i1', ('nchunk',), '1',
+        'restart flag: 1 once the chunk of columns is written', chunk_size=np.int64(cfg['chunk']))
+    var('check_status', 'S1', ('status_len',), '1',
+        'result of hiccup check: pending, passed, failed')
+    var('check_report', 'S1', ('report_len',), '1', 'report of the last hiccup check')
 
-        o.title = target.title
-        o.source = f'{cfg["source"]} {init_time:%Y-%m-%d %HZ}'
-        o.method = method_text(cfg)
-        o.hiccup_version = __version__
-        o.surface_adjust_method = SURFACE_ADJUST_METHOD
-        o.horizontal_interpolation = cfg['horiz']
-        o.wind_tf_depth = cfg['wind_tf_depth']
-        o.snow_to_ice = int(cfg['snow_to_ice'])
-        o.input_files = ', '.join(inputs)
-        o.tool = f'hiccup {__version__} rev {git_rev()}'
-        o.hiccup_config = json.dumps(cfg)
-        o.hiccup_run_id = run_id
-        o.history = f'{created}: created by hiccup ic'
+    gatts = dict(
+        title=target.title,
+        source=f'{cfg["source"]} {init_time:%Y-%m-%d %HZ}',
+        method=method_text(cfg),
+        hiccup_version=__version__,
+        surface_adjust_method=SURFACE_ADJUST_METHOD,
+        horizontal_interpolation=cfg['horiz'],
+        wind_tf_depth=float(cfg['wind_tf_depth']),
+        snow_to_ice=int(cfg['snow_to_ice']),
+        input_files=', '.join(inputs),
+        tool=f'hiccup {__version__} rev {git_rev()}',
+        hiccup_config=json.dumps(cfg),
+        hiccup_run_id=run_id,
+        history=f'{created}: created by hiccup ic',
+    )
 
-        o['lat'][:] = t['lat_d'][:]
-        o['lon'][:] = t['lon_d'][:]
-        for name in ['hyam', 'hybm', 'hyai', 'hybi', 'lev', 'ilev']:
-            o[name][:] = v[name][:]
-        o['P0'][...] = float(v['P0'][...]) if 'P0' in v.variables else 1.0e5
-        o['time'][0] = 0.0
-        o['date'][0] = int(f'{init_time:%Y%m%d}')
-        o['datesec'][0] = init_time.hour * 3600
-        o['chunk_done'][:] = np.zeros(nchunk, np.int8)
-        o.close()
-
+    tmp = out + '.partial'
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    set_stripe(tmp, stripe, log)
+    create_cdf5(tmp, dims, variables, gatts, numrecs=1)
     w = ColumnWriter(tmp)
-    if w.numrecs != 1:
-        raise RuntimeError('expected one record')
+    for name, x in coords.items():
+        w.write_var(name, x)
+    w.write_var('P0', np.float64(P0))
+    w.write_var('time', np.zeros(1))
+    w.write_var('date', np.array([int(f'{init_time:%Y%m%d}')], np.int32))
+    w.write_var('datesec', np.array([init_time.hour * 3600], np.int32))
     w.write_text('check_status', 'pending')
     w.write_text('check_report', '')
     w.close()
@@ -187,7 +202,7 @@ def slurm_task():
     return task, ntasks, (f'{job}.{step}' if job and step else '')
 
 
-def prepare(out, cfg, task, ntasks, force, run_id, wait, log):
+def prepare(out, cfg, task, ntasks, force, run_id, wait, log, stripe=STRIPE_COUNT):
     """Make sure out exists with this configuration: task 0 creates it, the
     others wait for it. Returns the stored configuration."""
     if force and ntasks > 1 and not run_id:
@@ -197,8 +212,10 @@ def prepare(out, cfg, task, ntasks, force, run_id, wait, log):
         if force and os.path.exists(out):
             os.remove(out)
         if not os.path.exists(out):
-            ncol, nlev, nchunk = create_output(out, cfg, run_id)
-            log(f'created {out}: ncol={ncol} nlev={nlev} chunks={nchunk}')
+            t0 = time.time()
+            ncol, nlev, nchunk = create_output(out, cfg, run_id, stripe, log)
+            log(f'created {out}: ncol={ncol} nlev={nlev} chunks={nchunk} '
+                f'in {time.time() - t0:.1f} s')
     t0 = time.time()
     while True:
         if os.path.exists(out):
@@ -212,6 +229,56 @@ def prepare(out, cfg, task, ntasks, force, run_id, wait, log):
         if time.time() - t0 > wait:
             raise TimeoutError(f'task {task}: no output file from task 0 after {wait:.0f} s')
         time.sleep(POLL)
+
+
+def rss_gb():
+    """Resident memory of this process [GB], from /proc (0 where there is none)."""
+    try:
+        with open('/proc/self/statm') as f:
+            return int(f.read().split()[1]) * os.sysconf('SC_PAGE_SIZE') / 1e9
+    except (OSError, ValueError):
+        return 0.0
+
+
+class ChunkWriter:
+    """Writes finished chunks in a background thread while the next chunk is
+    computed. One chunk at most is in flight: submit waits for the previous
+    one. For each chunk: write every variable, fsync, set its chunk_done
+    flag, then drop the file's cached pages."""
+
+    def __init__(self, w):
+        self.w = w
+        self.thread = None
+        self.error = None
+        self.seconds = 0.0
+
+    def _run(self, i, c0, arrays):
+        try:
+            t0 = time.time()
+            self.w.write_columns(arrays, c0)
+            self.w.set_flag('chunk_done', i)
+            self.w.drop_cache()
+            self.seconds = time.time() - t0
+        except BaseException as e:        # re-raised in the main thread by wait
+            self.error = e
+
+    def wait(self):
+        """Wait for the chunk in flight. Returns (seconds waited, seconds its
+        write took)."""
+        t0 = time.time()
+        if self.thread is not None:
+            self.thread.join()
+            self.thread = None
+        if self.error is not None:
+            e, self.error = self.error, None
+            raise e
+        return time.time() - t0, self.seconds
+
+    def submit(self, i, c0, arrays):
+        waited = self.wait()
+        self.thread = threading.Thread(target=self._run, args=(i, c0, arrays), daemon=True)
+        self.thread.start()
+        return waited
 
 
 def run_chunks(out, cfg, task, ntasks, log):
@@ -233,30 +300,44 @@ def run_chunks(out, cfg, task, ntasks, log):
                       cfg['snow_to_ice'], log, cfg['date'])
     vert = load_vert(cfg['vert'])
     topo = nc.Dataset(cfg['topo'])
-    log(f'task {task}: source loaded in {time.time() - t0:.0f} s')
-    for i, (c0, c1) in todo:
-        t1 = time.time()
-        lat = np.asarray(topo['lat_d'][c0:c1], np.float64)
-        lon = np.asarray(topo['lon_d'][c0:c1], np.float64)
-        phis = np.asarray(topo['PHIS_d'][c0:c1], np.float64)
-        if not (np.isfinite(lat).all() and np.isfinite(lon).all() and np.isfinite(phis).all()):
-            raise ValueError(f'non-finite topography/coordinates in columns {c0}:{c1}')
-        out_g, diag, ps_src = process_chunk(src, vert, lat, lon, phis, cfg['horiz'] == 'bicubic',
-                                            cfg['wind_tf_depth'])
-        for name, arr in out_g.items():
-            if not np.isfinite(arr).all():
-                raise ValueError(f'non-finite {name} in columns {c0}:{c1}')
-        out_g['phis'] = phis
-        t2 = time.time()
-        for name, arr in target.to_file(out_g).items():
-            w.write(name, c0, arr)
-        w.set_flag('chunk_done', i)
-        log(f'task {task}: cols {c0}:{c1} compute {t2 - t1:.1f} s write {time.time() - t2:.1f} s; '
-            f'dz [{diag[:, 0].min():.0f},{diag[:, 0].max():.0f}] m, '
-            f'qv removed max {diag[:, 1].max():.3f} kg/m2, '
-            f'max |ps - ps_src| {np.abs(out_g["ps"] - ps_src).max():.0f} Pa')
-    topo.close()
-    w.close()
+    log(f'task {task}: source loaded in {time.time() - t0:.0f} s, rss {rss_gb():.1f} GB')
+    cw = ChunkWriter(w)
+    prev = None
+    try:
+        for i, (c0, c1) in todo:
+            t1 = time.time()
+            lat = np.asarray(topo['lat_d'][c0:c1], np.float64)
+            lon = np.asarray(topo['lon_d'][c0:c1], np.float64)
+            phis = np.asarray(topo['PHIS_d'][c0:c1], np.float64)
+            if not (np.isfinite(lat).all() and np.isfinite(lon).all() and np.isfinite(phis).all()):
+                raise ValueError(f'non-finite topography/coordinates in columns {c0}:{c1}')
+            out_g, diag, ps_src = process_chunk(src, vert, lat, lon, phis,
+                                                cfg['horiz'] == 'bicubic', cfg['wind_tf_depth'])
+            for name, arr in out_g.items():
+                if not np.isfinite(arr).all():
+                    raise ValueError(f'non-finite {name} in columns {c0}:{c1}')
+            out_g['phis'] = phis
+            arrays = target.to_file(out_g)
+            arrays['lat'], arrays['lon'] = lat, lon
+            compute = time.time() - t1
+            waited, wrote = cw.submit(i, c0, arrays)
+            if prev is not None:
+                log(f'task {task}: cols {prev[0]}:{prev[1]} written in {wrote:.1f} s')
+            log(f'task {task}: cols {c0}:{c1} compute {compute:.1f} s, waited {waited:.1f} s for '
+                f'the previous write, rss {rss_gb():.1f} GB; '
+                f'dz [{diag[:, 0].min():.0f},{diag[:, 0].max():.0f}] m, '
+                f'qv removed max {diag[:, 1].max():.3f} kg/m2, '
+                f'max |ps - ps_src| {np.abs(out_g["ps"] - ps_src).max():.0f} Pa')
+            prev = (c0, c1)
+            del out_g, arrays, arr, diag, ps_src   # arr: last field, a view of the tracers
+        waited, wrote = cw.wait()
+        log(f'task {task}: cols {prev[0]}:{prev[1]} written in {wrote:.1f} s')
+    finally:
+        try:
+            cw.wait()
+        finally:
+            topo.close()
+            w.close()
     log(f'task {task}: done in {time.time() - t0:.0f} s')
     return len(todo)
 
@@ -285,13 +366,13 @@ def wait_for_chunks(out, wait, log):
 # --------------------------------------------------------------------------------------------------
 # Entry point
 def make_ic(out, cfg, task=None, ntasks=None, force=False, wait=1800.0, check=True,
-            nsample=20000, log=print):
+            nsample=20000, log=print, stripe=STRIPE_COUNT):
     """Create, fill and check out. Returns 0 on success, 1 if the check
     failed, 2 if chunks are still missing when task 0 gives up waiting."""
     s_task, s_ntasks, run_id = slurm_task()
     task = s_task if task is None else task
     ntasks = s_ntasks if ntasks is None else ntasks
-    cfg = prepare(out, cfg, task, ntasks, force, run_id, wait, log)
+    cfg = prepare(out, cfg, task, ntasks, force, run_id, wait, log, stripe)
     run_chunks(out, cfg, task, ntasks, log)
     if task != 0:
         return 0
