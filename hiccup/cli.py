@@ -4,6 +4,7 @@ Command line interface.
   hiccup ic     make an IC file: create, fill and check in one call. Run it the
                 same way on one process or under srun with one task per node;
                 rerun it to resume
+  hiccup sstice SST and sea-ice file for the data ocean, from NOAA OISST or ERA5
   hiccup check  check sampled columns of an IC file again
 """
 import argparse
@@ -65,6 +66,21 @@ def cmd_check(a, p):
 
 
 # --------------------------------------------------------------------------------------------------
+# hiccup sstice
+def cmd_sstice(a, p):
+    from hiccup.sstice import make_sstice
+    if a.source == 'noaa' and not (a.sst and a.ice):
+        p.error('--source noaa needs --sst and --ice')
+    if a.source == 'era5' and not (a.sfc or a.sst):
+        p.error('--source era5 needs --sfc (a file with sst and siconc)')
+    for f in (a.sst, a.ice, a.sfc):
+        if f and not os.path.isfile(f):
+            p.error(f'missing input: {f}')
+    return make_sstice(a.out, a.source, a.date, a.hour, sst=a.sst, ice=a.ice, sfc=a.sfc,
+                       res=a.res, log=lambda s: print(s, flush=True))
+
+
+# --------------------------------------------------------------------------------------------------
 # Parser
 def parser():
     p = argparse.ArgumentParser(prog='hiccup', description=__doc__,
@@ -116,6 +132,19 @@ def parser():
                    help='Lustre OSTs to stripe a new output file over, with 16 MiB stripes '
                         '(default 32; 0 keeps the directory default; ignored off Lustre)')
     i.set_defaults(func=cmd_ic)
+
+    s = sp.add_parser('sstice', help='SST and sea-ice file for the data ocean (docn)')
+    s.add_argument('--out', required=True, help='output file (netCDF4)')
+    s.add_argument('--source', choices=['noaa', 'era5'], required=True,
+                   help='noaa: OISST v2 daily (sst.day.mean.YYYY.nc, icec.day.mean.YYYY.nc); '
+                        'era5: a surface file with sst and siconc')
+    s.add_argument('--sst', help='noaa: the sst file')
+    s.add_argument('--ice', help='noaa: the icec file')
+    s.add_argument('--sfc', help='era5: file with sst and siconc')
+    s.add_argument('--date', required=True, help='YYYY-MM-DD')
+    s.add_argument('--hour', type=int, help='era5: analysis hour (NOAA is daily)')
+    s.add_argument('--res', type=float, default=1.0, help='output grid spacing [deg] (default 1)')
+    s.set_defaults(func=cmd_sstice)
 
     c = sp.add_parser('check', help='check sampled columns of an IC file')
     c.add_argument('--out', required=True)
