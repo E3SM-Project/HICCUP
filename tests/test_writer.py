@@ -10,9 +10,11 @@ import numpy as np
 
 from hiccup.writer import ColumnWriter, create_cdf5, read_layout
 
-DIMS = [('time', 0), ('ncol', 1001), ('lev', 7), ('ilev', 8), ('nchunk', 3), ('slen', 5)]
+DIMS = [('time', 0), ('ncol', 1001), ('lev', 7), ('ilev', 8), ('nchunk', 3), ('slen', 5),
+        ('one', 1)]
 VARS = [('T', 'f4', ('time', 'ncol', 'lev'), dict(units='K', long_name='temperature')),
         ('ps', 'f8', ('time', 'ncol'), dict(units='Pa', long_name='')),
+        ('Q', 'f4', ('time', 'ncol', 'one'), {}),
         ('lat', 'f8', ('ncol',), dict(units='degrees_north')),
         ('hyai', 'f8', ('ilev',), {}),
         ('P0', 'f8', (), dict(units='Pa')),
@@ -67,7 +69,8 @@ def test_columns_read_back(tmp_path):
     w = ColumnWriter(path)
     for c0 in range(0, 1001, 400):                  # chunks, out of order is fine
         c1 = min(c0 + 400, 1001)
-        w.write_columns({'T': T[c0:c1], 'ps': ps[c0:c1], 'lat': lat[c0:c1]}, c0)
+        w.write_columns({'T': T[c0:c1], 'ps': ps[c0:c1], 'lat': lat[c0:c1],
+                         'Q': T[c0:c1, :1]}, c0)
     w.write_var('hyai', np.linspace(0, 1, 8))
     w.write_var('P0', np.float64(1e5))
     w.write_var('date', np.array([20110519], np.int32))
@@ -76,6 +79,7 @@ def test_columns_read_back(tmp_path):
     idx = np.array([0, 5, 399, 400, 1000])
     np.testing.assert_array_equal(w.read_columns('T', idx), T[idx].astype(np.float32))
     np.testing.assert_array_equal(w.read_columns('lat', idx), lat[idx])
+    np.testing.assert_array_equal(w.read_columns('Q', idx), T[idx, :1].astype(np.float32))
     w.drop_cache()
     w.close()
     with nc.Dataset(path) as o:

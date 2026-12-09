@@ -329,7 +329,7 @@ def run_chunks(out, cfg, task, ntasks, log):
                 f'qv removed max {diag[:, 1].max():.3f} kg/m2, '
                 f'max |ps - ps_src| {np.abs(out_g["ps"] - ps_src).max():.0f} Pa')
             prev = (c0, c1)
-            del out_g, arrays, diag, ps_src
+            del out_g, arrays, arr, diag, ps_src   # arr: last field, a view of the tracers
         waited, wrote = cw.wait()
         log(f'task {task}: cols {prev[0]}:{prev[1]} written in {wrote:.1f} s')
     finally:

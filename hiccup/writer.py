@@ -198,27 +198,28 @@ class ColumnWriter:
         return self._pool
 
     def _row(self, name):
-        """(bytes per column, numpy dtype) of a column-indexed variable."""
+        """(values per column, numpy dtype, trailing dimension lengths) of a
+        column-indexed variable."""
         v = self.vars[name]
         d = [x for x in v['dims'] if x != 'time']
         if not d or d[0] != 'ncol':
             raise ValueError(f'{name}: first non-time dimension is not ncol')
+        trail = tuple(self.dims[x] for x in d[1:])
         row = 1
-        for x in d[1:]:
-            row *= self.dims[x]
-        return row, _TYPE_DTYPE[v['type']]
-
-    def _encode(self, name, data):
-        """data as a contiguous big-endian buffer of the variable's type."""
-        row, dt = self._row(name)
-        if data.size != data.shape[0] * row:
-            raise ValueError(f'{name}: data shape {data.shape} vs row length {row}')
-        return memoryview(np.ascontiguousarray(data, dtype=dt)).cast('B'), row
+        for n in trail:
+            row *= n
+        return row, _TYPE_DTYPE[v['type']], trail
 
     def _pwrite(self, buf, off):
         while len(buf):
             k = os.pwrite(self.fd, buf, off)
             buf, off = buf[k:], off + k
+
+    def _write_slice(self, data, dt, off):
+        """Encode one slice of columns to big-endian and write it. Each worker
+        encodes its own slice, so conversion buffers stay at IO_PIECE per
+        thread instead of a copy of the whole chunk."""
+        self._pwrite(memoryview(np.ascontiguousarray(data, dtype=dt)).cast('B'), off)
 
     def write(self, name, col0, data):
         """Write data[ncol_chunk, ...] at column col0 of variable name."""
@@ -226,18 +227,22 @@ class ColumnWriter:
 
     def write_columns(self, arrays, col0):
         """Write {name: data} at column col0, all variables at once through
-        the thread pool. Returns once every byte is written."""
+        the thread pool, in slices of about IO_PIECE bytes. Returns once
+        every byte is written."""
         jobs = []
         for name, data in arrays.items():
             v = self.vars[name]
-            buf, row = self._encode(name, data)
-            off = v['begin'] + col0 * row * _TYPE_SIZE[v['type']]
-            for p in range(0, len(buf), IO_PIECE):
-                jobs.append((buf[p:p + IO_PIECE], off + p))
+            row, dt, _ = self._row(name)
+            if data.size != data.shape[0] * row:
+                raise ValueError(f'{name}: data shape {data.shape} vs row length {row}')
+            nb = row * _TYPE_SIZE[v['type']]
+            step = max(1, IO_PIECE // nb)
+            for k in range(0, data.shape[0], step):
+                jobs.append((data[k:k + step], dt, v['begin'] + (col0 + k) * nb))
         if len(jobs) == 1:
-            self._pwrite(*jobs[0])
+            self._write_slice(*jobs[0])
             return
-        for f in [self._threads().submit(self._pwrite, b, o) for b, o in jobs]:
+        for f in [self._threads().submit(self._write_slice, *j) for j in jobs]:
             f.result()
 
     def write_var(self, name, data):
@@ -256,8 +261,8 @@ class ColumnWriter:
         through a memory map of the file: [len(idx), ...] in native byte
         order. Only the pages holding those columns are read."""
         v = self.vars[name]
-        row, dt = self._row(name)
-        shape = (self.dims['ncol'],) + ((row,) if row > 1 else ())
+        _, dt, trail = self._row(name)
+        shape = (self.dims['ncol'],) + trail
         m = np.memmap(self.path, dtype=dt, mode='r', offset=v['begin'], shape=shape)
         try:
             return m[np.asarray(idx)].astype(dt[1:])
