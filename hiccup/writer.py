@@ -11,9 +11,9 @@ Workers then write disjoint column ranges of each variable at byte offsets
 taken from the header, with os.pwrite. In the classic formats each
 variable's data is one contiguous, big-endian block starting at its 'begin'
 offset (for record variables with exactly one record, likewise), and the
-IC variables are laid out (time, ncol, ...), so a column range is one
-contiguous byte range. Workers never touch the header, so no locking or
-MPI-IO is needed.
+EAMxx IC variables are laid out (time, ncol, ...), so a column range is one
+contiguous byte range; EAM's (time, lev, ncol) gives one range per level.
+Workers never touch the header, so no locking or MPI-IO is needed.
 
 The same mechanism sets and reads the one-byte restart flags of the
 chunk_done variable, so restart state lives in the output file itself.
@@ -179,7 +179,8 @@ def create_cdf5(path, dims, variables, gatts=None, numrecs=1):
 # --------------------------------------------------------------------------------------------------
 # Writer
 class ColumnWriter:
-    """Write column ranges of (time, ncol, ...) or (ncol, ...) variables, and
+    """Write column ranges of (time, ncol, ...), (ncol, ...) or (time, lev, ncol)
+    variables, and
     single elements of 1D flag variables. Large writes are split into pieces
     written by a pool of threads, so a task keeps several requests in flight
     (os.pwrite releases the GIL). Also reads sampled columns back, for the
@@ -198,17 +199,22 @@ class ColumnWriter:
         return self._pool
 
     def _row(self, name):
-        """(values per column, numpy dtype, trailing dimension lengths) of a
-        column-indexed variable."""
+        """(values per column, numpy dtype, trailing dimension lengths, level
+        dimension length) of a column-indexed variable. Two layouts:
+        (time,) ncol, ... with each column contiguous (level dimension length
+        0), and (time,) lev, ncol (EAM) with one contiguous run of columns per
+        level."""
         v = self.vars[name]
         d = [x for x in v['dims'] if x != 'time']
+        if len(d) == 2 and d[1] == 'ncol':
+            return 1, _TYPE_DTYPE[v['type']], (self.dims[d[0]],), self.dims[d[0]]
         if not d or d[0] != 'ncol':
             raise ValueError(f'{name}: first non-time dimension is not ncol')
         trail = tuple(self.dims[x] for x in d[1:])
         row = 1
         for n in trail:
             row *= n
-        return row, _TYPE_DTYPE[v['type']], trail
+        return row, _TYPE_DTYPE[v['type']], trail, 0
 
     def _pwrite(self, buf, off):
         while len(buf):
@@ -227,15 +233,28 @@ class ColumnWriter:
 
     def write_columns(self, arrays, col0):
         """Write {name: data} at column col0, all variables at once through
-        the thread pool, in slices of about IO_PIECE bytes. Returns once
+        the thread pool, in slices of about IO_PIECE bytes. data is
+        [ncol_chunk, ...] in either layout (a (lev, ncol) variable takes
+        [ncol_chunk, nlev] and is written one level at a time). Returns once
         every byte is written."""
         jobs = []
         for name, data in arrays.items():
             v = self.vars[name]
-            row, dt, _ = self._row(name)
+            row, dt, trail, nlev = self._row(name)
+            size = _TYPE_SIZE[v['type']]
+            if nlev:
+                if data.shape[1:] != trail:
+                    raise ValueError(f'{name}: data shape {data.shape} vs {nlev} levels')
+                ncol = self.dims['ncol']
+                step = max(1, IO_PIECE // size)
+                for k in range(nlev):
+                    for j in range(0, data.shape[0], step):
+                        jobs.append((data[j:j + step, k], dt,
+                                     v['begin'] + (k * ncol + col0 + j) * size))
+                continue
             if data.size != data.shape[0] * row:
                 raise ValueError(f'{name}: data shape {data.shape} vs row length {row}')
-            nb = row * _TYPE_SIZE[v['type']]
+            nb = row * size
             step = max(1, IO_PIECE // nb)
             for k in range(0, data.shape[0], step):
                 jobs.append((data[k:k + step], dt, v['begin'] + (col0 + k) * nb))
@@ -259,12 +278,16 @@ class ColumnWriter:
     def read_columns(self, name, idx):
         """Columns idx (sorted indices) of a column-indexed variable, read
         through a memory map of the file: [len(idx), ...] in native byte
-        order. Only the pages holding those columns are read."""
+        order, in either layout. Only the pages holding those columns are
+        read."""
         v = self.vars[name]
-        _, dt, trail = self._row(name)
-        shape = (self.dims['ncol'],) + trail
+        _, dt, trail, nlev = self._row(name)
+        ncol = self.dims['ncol']
+        shape = (nlev, ncol) if nlev else (ncol,) + trail
         m = np.memmap(self.path, dtype=dt, mode='r', offset=v['begin'], shape=shape)
         try:
+            if nlev:
+                return np.ascontiguousarray(m[:, np.asarray(idx)].T.astype(dt[1:]))
             return m[np.asarray(idx)].astype(dt[1:])
         finally:
             del m

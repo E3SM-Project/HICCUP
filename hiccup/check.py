@@ -93,6 +93,15 @@ def run_check(out, nsample=20000, ref_pl=None):
         if (d[k] < 0).any():
             ok = False
             lines.append(f'  FAIL: negative {names[k]}')
+    # fields carried over from an IC source: finite values
+    core = set(names.values()) | {'lat', 'lon'}
+    extras = [n for n, v in o.variables.items() if n not in core and 'ncol' in v.dimensions
+              and ({'lev', 'ilev'} & set(v.dimensions))]
+    for n in extras:
+        x = get(n)
+        fin = bool(np.isfinite(x).all())
+        ok &= fin
+        lines.append(f'  {n:22s} min {np.nanmin(x):12.5g} max {np.nanmax(x):12.5g} finite {fin}')
     hyam, hybm = o['hyam'][:], o['hybm'][:]
     hyai, hybi = o['hyai'][:], o['hybi'][:]
     P0 = float(o['P0'][...])

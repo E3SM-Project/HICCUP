@@ -21,14 +21,17 @@ import numpy as np
 
 from hiccup import __version__
 from hiccup.check import run_check
-from hiccup.pipeline import load_source, load_vert, process_chunk
+from hiccup.pipeline import load_source, process_chunk, process_ic_columns, target_vert
+from hiccup.sources.ic import ICColumns
 from hiccup.surface import SURFACE_ADJUST_METHOD
 from hiccup.targets import get_target
 from hiccup.writer import ColumnWriter, create_cdf5
 
 # settings that define the IC: a rerun must use the same values
 CONFIG_KEYS = ['target', 'source', 'atm', 'sfc', 'ab', 'topo', 'vert', 'date', 'hour', 'horiz',
-               'wind_tf_depth', 'snow_to_ice', 'chunk']
+               'wind_tf_depth', 'snow_to_ice', 'chunk', 'src_topo']
+HYBRID_SOURCES = ['era5-ml', 'ifs-ml', 'merra2-ml', 'ic']
+MODEL_NAME = {'eamxx': 'EAMxx', 'eam': 'EAM'}
 STATUS_LEN = 16
 REPORT_LEN = 8192
 POLL = 2.0   # seconds between checks while waiting on other tasks
@@ -54,23 +57,62 @@ def git_rev():
 
 def make_config(target='eamxx', source=None, atm=None, sfc=None, ab=None, topo=None, vert=None,
                 date=None, hour=None, horiz='bicubic', wind_tf_depth=15000.0, snow_to_ice=True,
-                chunk=1_000_000, ref=None):
-    """Run configuration with absolute paths, as stored in the output file."""
+                chunk=1_000_000, ref=None, src_topo=None):
+    """Run configuration with absolute paths, as stored in the output file.
+    vert 'same' keeps the source's hybrid levels; horiz 'none' takes the
+    source columns as they are (an IC on the target grid). An IC source
+    never adds snow to ice (its qi is the model's own)."""
     path = lambda f: os.path.abspath(f) if f else None
-    return dict(target=target, source=source, atm=path(atm), sfc=path(sfc), ab=path(ab),
-                topo=path(topo), vert=path(vert), date=date, hour=int(hour), horiz=horiz,
-                wind_tf_depth=float(wind_tf_depth), snow_to_ice=bool(snow_to_ice),
-                chunk=int(chunk), ref=path(ref))
+    cfg = dict(target=target, source=source, atm=path(atm), sfc=path(sfc), ab=path(ab),
+               topo=path(topo), vert=vert if vert == 'same' else path(vert), date=date,
+               hour=int(hour), horiz=horiz, wind_tf_depth=float(wind_tf_depth),
+               snow_to_ice=bool(snow_to_ice) and source != 'ic', chunk=int(chunk), ref=path(ref))
+    if src_topo:
+        cfg['src_topo'] = path(src_topo)
+    validate_config(cfg)
+    return cfg
+
+
+def validate_config(cfg):
+    """Refuse combinations of source, --horiz and --vert that make no sense."""
+    src, horiz, vert = cfg['source'], cfg['horiz'], cfg['vert']
+    if horiz == 'none' and vert == 'same':
+        raise ValueError('--horiz none with --vert same would only copy the source')
+    if horiz == 'none' and src != 'ic':
+        raise ValueError('--horiz none needs --source ic (an IC file on the target grid)')
+    if src == 'ic' and horiz != 'none':
+        raise ValueError('--source ic works with --horiz none for now (vertical-only runs); '
+                         'IC to IC horizontal remap is not in this version yet')
+    if vert == 'same' and src not in HYBRID_SOURCES:
+        raise ValueError(f'--vert same needs a source on hybrid levels ({", ".join(HYBRID_SOURCES)})')
+    if cfg.get('src_topo') and src != 'ic':
+        raise ValueError('--src-topo is for --source ic')
+
+
+def open_ic(cfg):
+    """The IC source reader of a run. Extra fields are carried only when the
+    source and target are the same model."""
+    ic = ICColumns(cfg['atm'], cfg.get('src_topo'))
+    if ic.model != cfg['target']:
+        ic.skipped += [e[0] for e in ic.extras]
+        ic.extras = []
+    return ic
 
 
 def method_text(cfg):
     """One-paragraph description of the method, for the method attribute."""
+    if cfg['horiz'] == 'none':
+        horiz = ('no horizontal interpolation (source IC columns on the target grid; fields '
+                 'other than T, U, V, q, condensate, ozone carried over: mixing ratios and '
+                 'number concentrations like the tracers, others like T)')
+    else:
+        horiz = (f'horizontal {cfg["horiz"]} along source levels (moisture/condensate/ozone '
+                 'limited to local 2x2 range; winds as 3D vectors)')
     d = cfg['wind_tf_depth']
     wind = (f'at terrain-following lookup pressures blending to pressure matching over '
             f'{d / 100:g} hPa above the surface (or twice the depth of the model surface '
             f'below the source surface, if larger)' if d > 0 else 'by pressure matching')
-    return (f'horizontal {cfg["horiz"]} along source levels (moisture/condensate/ozone limited '
-            'to local 2x2 range; winds as 3D vectors); ps adjusted to PHIS_d by '
+    return (f'{horiz}; ps adjusted to PHIS_d by '
             'hypsometric interpolation within the source column (lapse-rate '
             f'extrapolation below the source surface); T linear in ln p; U,V linear in ln p '
             f'{wind}; q and tracers mass-conserving PLM remap; supersaturation (liquid, '
@@ -116,17 +158,33 @@ def create_output(out, cfg, run_id='', stripe=STRIPE_COUNT, log=print):
     target = get_target(cfg['target'], cfg['snow_to_ice'])
     with nc.Dataset(cfg['topo']) as t:
         ncol = len(t.dimensions['ncol_d'])
-    with nc.Dataset(cfg['vert']) as v:
-        nlev = len(v.dimensions['lev'])
-        coords = {k: np.asarray(v[k][:], np.float64)
-                  for k in ['hyam', 'hybm', 'hyai', 'hybi', 'lev', 'ilev']}
-        coord_names = {k: (v[k].long_name if 'long_name' in v[k].ncattrs() else k)
-                       for k in ['hyam', 'hybm', 'hyai', 'hybi']}
-        P0 = float(v['P0'][...]) if 'P0' in v.variables else 1.0e5
+    vert = target_vert(cfg)
+    nlev = vert['hyam'].size
+    coords = {k: vert[k] for k in ['hyam', 'hybm', 'hyai', 'hybi', 'lev', 'ilev']}
+    coord_names = vert['names']
+    P0 = vert['P0']
+    extras = []
+    title, source = target.title, cfg['source']
+    if cfg['source'] == 'ic':
+        ic = open_ic(cfg)
+        try:
+            if ic.ncol != ncol:
+                raise ValueError(f'{cfg["atm"]} has {ic.ncol} columns, --topo has {ncol}')
+            note = ic.check_time(cfg['date'], cfg['hour'])
+            if note:
+                log(note)
+            if ic.skipped:
+                log(f'not carried over: {", ".join(ic.skipped)}')
+            extras = ic.extras
+            source = f'{MODEL_NAME[ic.model]} IC'
+            title = target.title.replace('from reanalysis', f'remapped from an {source}')
+        finally:
+            ic.close()
     init_time = datetime.datetime.strptime(f'{cfg["date"]} {cfg["hour"]}', '%Y-%m-%d %H')
     nchunk = len(chunk_ranges(ncol, cfg['chunk']))
     created = datetime.datetime.now().isoformat(timespec='seconds')
-    inputs = [f for f in (cfg['atm'], cfg['sfc'], cfg['ab'], cfg['topo'], cfg['vert']) if f]
+    inputs = [f for f in (cfg['atm'], cfg['sfc'], cfg['ab'], cfg['topo'], cfg['vert'],
+                          cfg.get('src_topo')) if f and f != 'same']
 
     dims = [('time', 0), ('ncol', ncol), ('lev', nlev), ('ilev', nlev + 1), ('nchunk', nchunk),
             ('status_len', STATUS_LEN), ('report_len', REPORT_LEN)]
@@ -136,7 +194,9 @@ def create_output(out, cfg, run_id='', stripe=STRIPE_COUNT, log=print):
         variables.append((name, dt, vdims, dict(units=units, long_name=long_name, **extra)))
 
     for name in target.fields_3d():
-        var(name, 'f4', ('time', 'ncol', 'lev'), *target.meta[name])
+        var(name, 'f4', target.dims('lev'), *target.meta[name])
+    for name, levdim, _, dt, units, long_name in extras:
+        var(name, dt, target.dims(levdim), units or '1', long_name)
     for key in ('ps', 'phis'):
         name = target.names[key]
         var(name, 'f8', ('time', 'ncol'), *target.meta[name])
@@ -158,8 +218,8 @@ def create_output(out, cfg, run_id='', stripe=STRIPE_COUNT, log=print):
     var('check_report', 'S1', ('report_len',), '1', 'report of the last hiccup check')
 
     gatts = dict(
-        title=target.title,
-        source=f'{cfg["source"]} {init_time:%Y-%m-%d %HZ}',
+        title=title,
+        source=f'{source} {init_time:%Y-%m-%d %HZ}',
         method=method_text(cfg),
         hiccup_version=__version__,
         surface_adjust_method=SURFACE_ADJUST_METHOD,
@@ -296,11 +356,17 @@ def run_chunks(out, cfg, task, ntasks, log):
         w.close()
         return 0
     t0 = time.time()
-    src = load_source(cfg['source'], cfg['atm'], cfg['sfc'], cfg['ab'], cfg['hour'],
-                      cfg['snow_to_ice'], log, cfg['date'])
-    vert = load_vert(cfg['vert'])
+    ic = src = None
+    if cfg['source'] == 'ic':
+        ic = open_ic(cfg)
+        what = 'IC opened'
+    else:
+        src = load_source(cfg['source'], cfg['atm'], cfg['sfc'], cfg['ab'], cfg['hour'],
+                          cfg['snow_to_ice'], log, cfg['date'])
+        what = 'source loaded'
+    vert = target_vert(cfg)
     topo = nc.Dataset(cfg['topo'])
-    log(f'task {task}: source loaded in {time.time() - t0:.0f} s, rss {rss_gb():.1f} GB')
+    log(f'task {task}: {what} in {time.time() - t0:.0f} s, rss {rss_gb():.1f} GB')
     cw = ChunkWriter(w)
     prev = None
     try:
@@ -311,8 +377,14 @@ def run_chunks(out, cfg, task, ntasks, log):
             phis = np.asarray(topo['PHIS_d'][c0:c1], np.float64)
             if not (np.isfinite(lat).all() and np.isfinite(lon).all() and np.isfinite(phis).all()):
                 raise ValueError(f'non-finite topography/coordinates in columns {c0}:{c1}')
-            out_g, diag, ps_src = process_chunk(src, vert, lat, lon, phis,
-                                                cfg['horiz'] == 'bicubic', cfg['wind_tf_depth'])
+            if ic is None:
+                out_g, diag, ps_src = process_chunk(src, vert, lat, lon, phis,
+                                                    cfg['horiz'] == 'bicubic', cfg['wind_tf_depth'])
+            else:
+                same_columns(ic, c0, c1, lat, lon)
+                cols = ic.read(c0, c1)
+                out_g, diag, ps_src = process_ic_columns(ic, cols, vert, phis, cfg['wind_tf_depth'])
+                del cols
             for name, arr in out_g.items():
                 if not np.isfinite(arr).all():
                     raise ValueError(f'non-finite {name} in columns {c0}:{c1}')
@@ -338,8 +410,25 @@ def run_chunks(out, cfg, task, ntasks, log):
         finally:
             topo.close()
             w.close()
+            if ic is not None:
+                ic.close()
     log(f'task {task}: done in {time.time() - t0:.0f} s')
     return len(todo)
+
+
+def same_columns(ic, c0, c1, lat, lon, tol=1.0e-5):
+    """With --horiz none the source columns must be the target columns: compare
+    the IC's own coordinates, where it has them, with lat_d, lon_d."""
+    slat, slon = ic.lat_lon(c0, c1)
+    if slat is None:
+        return
+    dlon = np.abs((slon - lon + 180.0) % 360.0 - 180.0)
+    bad = (np.abs(slat - lat) > tol) | ((dlon > tol) & (np.abs(lat) < 90.0 - tol))
+    if bad.any():
+        k = int(np.argmax(bad))
+        raise ValueError(f'--horiz none: source column {c0 + k} is at ({slat[k]:.6f}, '
+                         f'{slon[k]:.6f}), the target at ({lat[k]:.6f}, {lon[k]:.6f}); the IC is '
+                         'not on the --topo grid')
 
 
 def wait_for_chunks(out, wait, log):

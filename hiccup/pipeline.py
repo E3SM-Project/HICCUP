@@ -33,11 +33,59 @@ def load_source(kind, atm, sfc, ab, hour, snow_to_ice=True, log=print, date=None
 
 
 def load_vert(path):
-    """Target hybrid coefficients from a vertical grid file."""
+    """Target hybrid coefficients from a vertical grid file: hyam, hybm, hyai,
+    hybi, P0, and for the output file lev, ilev and the coefficients' long
+    names."""
     with nc.Dataset(path) as v:
         vert = {k: np.asarray(v[k][:], np.float64) for k in ['hyam', 'hybm', 'hyai', 'hybi']}
         vert['P0'] = float(v['P0'][...]) if 'P0' in v.variables else P0_DEFAULT
+        for k in ('lev', 'ilev'):
+            vert[k] = np.asarray(v[k][:], np.float64)
+        vert['names'] = {k: (v[k].long_name if 'long_name' in v[k].ncattrs() else k)
+                         for k in ['hyam', 'hybm', 'hyai', 'hybi']}
     return vert
+
+
+def vert_from_half(ah, bh, P0=P0_DEFAULT):
+    """Target levels equal to a source's hybrid levels, from its interface a
+    [Pa] and b (top to bottom); full levels are the interface means, as the
+    model-level readers take them."""
+    ah, bh = np.asarray(ah, np.float64), np.asarray(bh, np.float64)
+    vert = dict(hyai=ah / P0, hybi=bh.copy(), hyam=0.5 * (ah[:-1] + ah[1:]) / P0,
+                hybm=0.5 * (bh[:-1] + bh[1:]), P0=float(P0))
+    vert['lev'] = 1000.0 * (vert['hyam'] + vert['hybm'])
+    vert['ilev'] = 1000.0 * (vert['hyai'] + vert['hybi'])
+    vert['names'] = {k: k for k in ['hyam', 'hybm', 'hyai', 'hybi']}
+    return vert
+
+
+def target_vert(cfg):
+    """Target levels of a run: the vertical grid file, or with vert 'same'
+    the source's own hybrid levels."""
+    if cfg['vert'] != 'same':
+        return load_vert(cfg['vert'])
+    kind = cfg['source']
+    if kind == 'ic':
+        with nc.Dataset(cfg['atm']) as d:
+            P0 = float(d['P0'][...]) if 'P0' in d.variables else P0_DEFAULT
+            vert = {k: np.asarray(d[k][:], np.float64) for k in ['hyam', 'hybm', 'hyai', 'hybi']}
+            vert['P0'] = P0
+            vert['lev'] = (np.asarray(d['lev'][:], np.float64) if 'lev' in d.variables
+                           else 1000.0 * (vert['hyam'] + vert['hybm']))
+            vert['ilev'] = (np.asarray(d['ilev'][:], np.float64) if 'ilev' in d.variables
+                            else 1000.0 * (vert['hyai'] + vert['hybi']))
+            vert['names'] = {k: k for k in ['hyam', 'hybm', 'hyai', 'hybi']}
+        return vert
+    if kind in ('era5-ml', 'ifs-ml'):
+        ab = np.loadtxt(cfg['ab'])
+        return vert_from_half(ab[:, 0], ab[:, 1])
+    if kind == 'merra2-ml':
+        src = read_source(kind, cfg['atm'], None, None, [], cfg['hour'], cfg['date'])
+        vert = vert_from_half(src.a_half, src.b_half)
+        vert['hyam'], vert['hybm'] = src.a_full / P0_DEFAULT, src.b_full.copy()
+        vert['lev'] = 1000.0 * (vert['hyam'] + vert['hybm'])
+        return vert
+    raise ValueError(f'--vert same needs a source on hybrid levels, not {kind}')
 
 
 # --------------------------------------------------------------------------------------------------
@@ -71,19 +119,65 @@ def process_chunk(src, vert, lat, lon, phis, cubic=True, wind_tf_depth=15000.0):
     for k, (f, _) in enumerate(TRACERS):
         horiz.interp_scalar(src.f3d[f], jj, ii, wy, wx, True, trc_s[k])
 
+    return column_step(src.is_ml, src.a_full, src.b_full, src.a_half, src.b_half, ps_src, zs_src,
+                       phis, T_s, q_s, u_s, v_s, trc_s, vert, wind_tf_depth)
+
+
+def column_step(is_ml, a_full, b_full, a_half, b_half, ps_src, zs_src, phis, T_s, q_s, u_s, v_s,
+                trc_s, vert, wind_tf_depth=15000.0):
+    """The column pipeline on source columns already at the target nodes:
+    surface adjustment, vertical remap, state adjustment. trc_s holds the
+    tracers [ntr, ncol, nsrc], the first three in TRACERS order. Returns
+    (out, diag, ps_src) as process_chunk does; tracers past the first three
+    are in out['tracers'] [ntr-3, ncol, nlev]."""
+    n = ps_src.size
     nt = vert['hyam'].size
     T_o = np.empty((n, nt))
     q_o = np.empty((n, nt))
     u_o = np.empty((n, nt))
     v_o = np.empty((n, nt))
-    trc_o = np.empty((len(TRACERS), n, nt))
+    trc_o = np.empty((trc_s.shape[0], n, nt))
     ps_o = np.empty(n)
     diag = np.empty((n, 3))
-    column.column_kernel(src.is_ml, src.a_full, src.b_full, src.a_half, src.b_half,
+    column.column_kernel(is_ml, a_full, b_full, a_half, b_half,
                          ps_src, zs_src, phis, T_s, q_s, u_s, v_s, trc_s,
                          vert['hyam'], vert['hybm'], vert['hyai'], vert['hybi'], vert['P0'],
                          wind_tf_depth, T_o, q_o, u_o, v_o, trc_o, ps_o, diag)
     out = {'t': T_o, 'u': u_o, 'v': v_o, 'qv': q_o, 'ps': ps_o}
     for k, (_, name) in enumerate(TRACERS):
         out[name] = trc_o[k]
+    if trc_o.shape[0] > len(TRACERS):
+        out['tracers'] = trc_o[len(TRACERS):]
+    return out, diag, ps_src
+
+
+# --------------------------------------------------------------------------------------------------
+# IC columns
+def process_ic_columns(ic, cols, vert, phis, wind_tf_depth=15000.0):
+    """Remap columns read from an IC file (hiccup.sources.ic.ICColumns.read)
+    that already sit at the target nodes. Returns (out, diag, ps_src) with the
+    generic fields, plus the IC's extra fields by name: tracers through the
+    mass-conserving remap with the core tracers, the rest linear in ln p
+    (end values beyond the source levels)."""
+    tracers = [e for e in ic.extras if e[2] == 'tracer' and e[1] == 'lev']
+    trc_s = np.stack([cols[f] for f in ('qc', 'qi', 'o3')] + [cols[e[0]] for e in tracers])
+    out, diag, ps_src = column_step(True, ic.a_full, ic.b_full, ic.a_half, ic.b_half,
+                                    cols['ps'], cols['phis'], phis,
+                                    np.ascontiguousarray(cols['t']), np.ascontiguousarray(cols['qv']),
+                                    np.ascontiguousarray(cols['u']), np.ascontiguousarray(cols['v']),
+                                    np.ascontiguousarray(trc_s), vert, wind_tf_depth)
+    for k, e in enumerate(tracers):
+        out[e[0]] = out['tracers'][k]
+    out.pop('tracers', None)
+    for name, levdim, kind, *_ in ic.extras:
+        if name in out:
+            continue
+        if levdim == 'lev':
+            a_s, b_s, a_t, b_t = ic.a_full, ic.b_full, vert['hyam'] * vert['P0'], vert['hybm']
+        else:
+            a_s, b_s, a_t, b_t = ic.a_half, ic.b_half, vert['hyai'] * vert['P0'], vert['hybi']
+        res = np.empty((cols['ps'].size, a_t.size))
+        column.interp_state(a_s, b_s, cols['ps'], np.ascontiguousarray(cols[name]), a_t, b_t,
+                            out['ps'], kind == 'tracer', res)
+        out[name] = res
     return out, diag, ps_src

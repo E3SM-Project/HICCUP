@@ -1,0 +1,192 @@
+"""
+An existing np4 IC file (EAMxx or EAM) as a source.
+
+The IC is already on hybrid model levels, so its columns go through the same
+column pipeline as reanalysis columns: surface adjustment to the target
+PHIS_d, vertical remap, state adjustment. Columns are read one chunk at a time
+(the file can be far larger than memory), so unlike the lat-lon readers this
+one does not return a Source; ICColumns.read gives the columns of a chunk
+directly.
+
+Fields:
+  core   T, U, V, qv, qc, qi, o3 (as mass mixing ratio), ps, under either
+         model's names
+  extra  every other (ncol, lev) or (ncol, ilev) field, such as P3 number
+         concentrations, rime fields or TKE in a spun-up EAMxx state. Fields
+         whose units are a mixing ratio or a number per mass (kg/kg, 1/kg,
+         #/kg, mol/mol) are remapped like the tracers (limited, mass
+         conserving, non-negative); the rest like T, linear in ln p. Extras
+         are only carried when the source and target model are the same,
+         since the two models' prognostics do not correspond.
+
+Source surface: the surface geopotential the source run used. Taken from
+--src-topo (PHIS_d) when given. Otherwise only from a file that HICCUP 2
+wrote (it has a surface_adjust_method attribute), whose phis is PHIS_d; the
+phis of a HICCUP 1.x IC is the remapped reanalysis surface, up to 2 km away
+from PHIS_d, and would put the surface adjustment in the wrong place.
+"""
+import netCDF4 as nc
+import numpy as np
+
+from hiccup.constants import MWDRY, MWO3, P0_DEFAULT
+
+# --------------------------------------------------------------------------------------------------
+# Names
+CORE = {
+    'eamxx': {'t': 'T_mid', 'u': 'U', 'v': 'V', 'qv': 'qv', 'qc': 'qc', 'qi': 'qi',
+              'o3': 'o3_volume_mix_ratio', 'ps': 'ps', 'phis': 'phis'},
+    'eam': {'t': 'T', 'u': 'U', 'v': 'V', 'qv': 'Q', 'qc': 'CLDLIQ', 'qi': 'CLDICE',
+            'o3': 'O3', 'ps': 'PS', 'phis': 'PHIS'},
+}
+WINDS = 'horiz_winds'        # EAMxx model output: (ncol, dim2, lev), U then V
+
+# fields describing the pressure or height of levels, which follow from the
+# new ps and levels and are never carried over
+DERIVED = {'p_mid', 'p_int', 'p_dry_mid', 'p_dry_int', 'pseudo_density', 'pseudo_density_dry',
+           'dp', 'z_mid', 'z_int', 'dz', 'PMID', 'PINT', 'PDEL', 'Z3'}
+
+TRACER_UNITS = {'kg/kg', 'kg kg-1', 'kg kg**-1', '1/kg', '#/kg', 'kg-1', '1 kg-1', 'mol/mol',
+                'mol mol-1'}
+
+
+def model_of(ds):
+    """eamxx or eam, from the variable names of an open IC file."""
+    v = ds.variables
+    if 'T_mid' in v:
+        return 'eamxx'
+    if 'T' in v and 'PS' in v:
+        return 'eam'
+    raise ValueError(f'{ds.filepath()}: not an EAMxx (T_mid) or EAM (T, PS) IC file')
+
+
+def _lev_dims(var):
+    """(level dimension, level first) of a (time,) ncol x lev field, or None."""
+    d = [x for x in var.dimensions if x != 'time']
+    if len(d) != 2 or 'ncol' not in d:
+        return None
+    levdim = d[1] if d[0] == 'ncol' else d[0]
+    if levdim not in ('lev', 'ilev'):
+        return None
+    return levdim, d[0] != 'ncol'
+
+
+def is_tracer(units):
+    return (units or '').strip() in TRACER_UNITS
+
+
+# --------------------------------------------------------------------------------------------------
+# Reader
+class ICColumns:
+    """Column reader for an IC file. Attributes: model (eamxx or eam), ncol,
+    the source hybrid coefficients (a_full, b_full, a_half, b_half in Pa and
+    1, as the reanalysis Sources have them, plus hyam..hybi and P0 as in the
+    file), extras [(name, levdim, kind, dtype, units, long_name)] with kind
+    tracer or state."""
+
+    def __init__(self, path, src_topo=None, carry_extras=True):
+        self.path = path
+        self.ds = nc.Dataset(path)
+        self.ds.set_auto_mask(False)
+        ds = self.ds
+        self.model = model_of(ds)
+        self.names = CORE[self.model]
+        self.ncol = len(ds.dimensions['ncol'])
+        self.P0 = float(ds['P0'][...]) if 'P0' in ds.variables else P0_DEFAULT
+        for k in ('hyam', 'hybm', 'hyai', 'hybi'):
+            setattr(self, k, np.asarray(ds[k][:], np.float64))
+        self.a_full, self.b_full = self.hyam * self.P0, self.hybm
+        self.a_half, self.b_half = self.hyai * self.P0, self.hybi
+        self.has_winds = WINDS in ds.variables and not ('U' in ds.variables and 'V' in ds.variables)
+        need = [self.names[k] for k in ('t', 'qv', 'qc', 'qi', 'o3', 'ps')]
+        need += [] if self.has_winds else ['U', 'V']
+        missing = [n for n in need if n not in ds.variables]
+        if missing:
+            raise ValueError(f'{path}: missing {", ".join(missing)}')
+
+        # source surface geopotential
+        self.topo = None
+        if src_topo:
+            self.topo = nc.Dataset(src_topo)
+            if len(self.topo.dimensions['ncol_d']) != self.ncol:
+                raise ValueError(f'--src-topo {src_topo} has {len(self.topo.dimensions["ncol_d"])} '
+                                 f'columns, the IC has {self.ncol}')
+        elif 'surface_adjust_method' not in ds.ncattrs() or self.names['phis'] not in ds.variables:
+            raise ValueError(f'{path} was not made by HICCUP 2, so its {self.names["phis"]} may not '
+                             'be the surface the source run used: give that run\'s topography '
+                             'file with --src-topo')
+
+        # extra fields
+        core = set(self.names.values()) | {WINDS}
+        self.extras = []
+        self.skipped = []
+        for name, var in ds.variables.items():
+            if name in core or name in DERIVED or 'ncol' not in var.dimensions:
+                continue
+            ld = _lev_dims(var)
+            if ld is None or not carry_extras or var.dtype.kind != 'f':
+                if ld is not None or len(var.dimensions) > 2:
+                    self.skipped.append(name)
+                continue
+            units = getattr(var, 'units', '')
+            self.extras.append((name, ld[0], 'tracer' if is_tracer(units) else 'state',
+                                var.dtype.str[1:], units, getattr(var, 'long_name', name)))
+
+    def close(self):
+        self.ds.close()
+        if self.topo is not None:
+            self.topo.close()
+
+    def _read(self, name, c0, c1):
+        """Columns c0:c1 of a (time,) ncol [x lev] field as float64 [ncol(, lev)]."""
+        var = self.ds[name]
+        d = list(var.dimensions)
+        sl = tuple(0 if x == 'time' else slice(c0, c1) if x == 'ncol' else slice(None) for x in d)
+        a = np.asarray(var[sl], np.float64)
+        rest = [x for x in d if x != 'time']
+        if rest[0] != 'ncol':
+            a = a.T
+        return np.ascontiguousarray(a)
+
+    def lat_lon(self, c0, c1):
+        """Source column coordinates (degrees), when the file has them."""
+        for la, lo in (('lat', 'lon'), ('lat_d', 'lon_d')):
+            if la in self.ds.variables and lo in self.ds.variables:
+                return self._read(la, c0, c1), self._read(lo, c0, c1)
+        return None, None
+
+    def read(self, c0, c1):
+        """Columns c0:c1: dict with generic t, u, v, qv, qc, qi, o3 [n, nlev]
+        (o3 as mass mixing ratio), ps, phis [n], and the extras by name."""
+        n = self.names
+        out = {k: self._read(n[k], c0, c1) for k in ('t', 'qv', 'qc', 'qi', 'o3', 'ps')}
+        if self.has_winds:
+            var = self.ds[WINDS]
+            sl = tuple(0 if x == 'time' else slice(c0, c1) if x == 'ncol' else slice(None)
+                       for x in var.dimensions)
+            w = np.asarray(var[sl], np.float64)
+            dd = [x for x in var.dimensions if x != 'time']
+            w = np.moveaxis(w, [dd.index('ncol'), dd.index('dim2')], [0, 1])
+            out['u'], out['v'] = np.ascontiguousarray(w[:, 0]), np.ascontiguousarray(w[:, 1])
+        else:
+            out['u'], out['v'] = self._read('U', c0, c1), self._read('V', c0, c1)
+        if self.model == 'eamxx':
+            out['o3'] = out['o3'] * (MWO3 / MWDRY)        # volume -> mass mixing ratio
+        if self.topo is not None:
+            out['phis'] = np.asarray(self.topo['PHIS_d'][c0:c1], np.float64)
+        else:
+            out['phis'] = self._read(n['phis'], c0, c1)
+        for name, *_ in self.extras:
+            out[name] = self._read(name, c0, c1)
+        return out
+
+    def check_time(self, date, hour):
+        """Refuse a file whose date/datesec say it is not at the requested time."""
+        v = self.ds.variables
+        if 'date' not in v or 'datesec' not in v:
+            return f'note: {self.path} has no date/datesec; taking it to be {date} {hour:02d}Z'
+        d = int(np.atleast_1d(v['date'][:])[0])
+        s = int(np.atleast_1d(v['datesec'][:])[0])
+        want = int(date.replace('-', ''))
+        if d != want or s != int(hour) * 3600:
+            raise ValueError(f'{self.path} is at {d} {s} s, not {want} {int(hour) * 3600} s')
+        return None
