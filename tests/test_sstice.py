@@ -77,3 +77,9 @@ def test_leap_day_refused(tmp_path):
     from hiccup.sstice import make_sstice
     with pytest.raises(ValueError, match='February 29'):
         make_sstice(str(tmp_path / 'x.nc'), 'noaa', '2008-02-29', **NOAA)
+
+
+def test_era5_needs_hour(tmp_path):
+    from hiccup.sstice import make_sstice
+    with pytest.raises(ValueError, match='--hour'):
+        make_sstice(str(tmp_path / 'x.nc'), 'era5', '2008-10-01', sfc=ERA5_SFC)

@@ -74,6 +74,8 @@ def cmd_sstice(a, p):
         p.error('--source noaa needs --sst and --ice')
     if a.source == 'era5' and not (a.sfc or a.sst):
         p.error('--source era5 needs --sfc (a file with sst and siconc)')
+    if a.source == 'era5' and a.hour is None:
+        p.error('--source era5 needs --hour')
     for f in (a.sst, a.ice, a.sfc):
         if f and not os.path.isfile(f):
             p.error(f'missing input: {f}')

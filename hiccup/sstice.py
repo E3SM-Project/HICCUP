@@ -155,6 +155,8 @@ def read_sstice(source, date, hour=None, sst=None, ice=None, sfc=None):
 # Entry point
 def make_sstice(out, source, date, hour=None, sst=None, ice=None, sfc=None, res=1.0, log=print):
     """Write the docn SST and ice file out. Returns 0."""
+    if source == 'era5' and hour is None:
+        raise ValueError('ERA5 needs --hour: the output time must be the hour that was read')
     if date[5:] == '02-29':
         raise ValueError('E3SM runs on a noleap calendar, which has no February 29')
     s, i, lat, lon = read_sstice(source, date, hour, sst, ice, sfc)
