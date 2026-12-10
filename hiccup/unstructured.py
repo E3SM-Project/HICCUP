@@ -232,7 +232,8 @@ class Remap:
     def _gauss(self, p, h_t, h_s, budget):
         """Gaussian weights for targets p from all source nodes within
         GAUSS_RADIUS * h_t, as flat (row, source index, weight) arrays sorted
-        by row (and by distance within a row). Rows are taken in order of
+        by row, then distance, then source index, so the sums do not depend
+        on how rows were grouped. Rows are taken in order of
         radius, in groups whose query arrays stay near budget entries; rows
         that fill k are queried again with twice the k."""
         n = p.shape[0]
@@ -266,9 +267,9 @@ class Remap:
                 rows = rows[full]
                 k = min(self.nsrc, 2 * k)
             a = b
-        row = np.concatenate(rows_out)
-        o = np.argsort(row, kind='stable')
-        row, col, dist = row[o], np.concatenate(cols_out)[o], np.concatenate(d_out)[o]
+        row, col, dist = np.concatenate(rows_out), np.concatenate(cols_out), np.concatenate(d_out)
+        o = np.lexsort((col, dist, row))     # the tree's order of equal distances depends on k
+        row, col, dist = row[o], col[o], dist[o]
         x = np.exp(-0.5 * (dist / (GAUSS_SIGMA * h_t[row])) ** 2)
         tot = np.bincount(row, weights=x, minlength=n)
         return row, col, x / tot[row]

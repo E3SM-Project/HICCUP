@@ -84,6 +84,8 @@ def test_read_runs_bound_the_span():
     runs = ICColumns.runs(sparse)
     assert all(r[-1] - r[0] + 1 <= max(16384, 4 * r.size) for r in runs)
     np.testing.assert_array_equal(np.concatenate(runs), sparse)
+    even = np.arange(8192) * 8                        # ties: bisect, not peel
+    assert len(ICColumns.runs(even)) == 4
     dense = np.sort(np.random.default_rng(0).choice(10 ** 6, 5 * 10 ** 5, replace=False))
     assert len(ICColumns.runs(dense)) == 1
 
@@ -207,10 +209,11 @@ def test_same_grid_matches_vertical_only(grids, tmp_path):
             np.testing.assert_allclose(x[v][:], y[v][:], rtol=1e-12, atol=0, err_msg=v)
 
 
-def test_chunking_and_tasks_do_not_change_answer(grids, tmp_path):
+@pytest.mark.parametrize('ne', [12, 4])     # linear fit, Gaussian average
+def test_chunking_and_tasks_do_not_change_answer(grids, tmp_path, ne):
     a, b = str(tmp_path / 'one.nc'), str(tmp_path / 'two.nc')
-    assert make_ic(a, remap_config(grids, 12, chunk=5000), task=0, ntasks=1, log=quiet) == 0
-    cfg = remap_config(grids, 12, chunk=300)
+    assert make_ic(a, remap_config(grids, ne, chunk=5000), task=0, ntasks=1, log=quiet) == 0
+    cfg = remap_config(grids, ne, chunk=97)
     assert make_ic(b, cfg, task=0, ntasks=2, log=quiet, wait=0.5) == 2     # task 1 not run yet
     assert make_ic(b, cfg, task=1, ntasks=2, log=quiet) == 0
     assert make_ic(b, cfg, task=0, ntasks=1, log=quiet) == 0

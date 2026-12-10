@@ -199,7 +199,8 @@ class ICColumns:
         inside a run is over gap columns, and a run spans at most overread
         times its number of columns (or gap columns, if more), so scattered
         indices never turn into one huge read. Runs too wide are split at
-        their largest gap."""
+        their largest gap, the one nearest the middle among equal gaps, so
+        evenly spaced indices are bisected rather than peeled one at a time."""
         idx = np.asarray(idx, np.int64)
         todo = np.split(idx, np.where(np.diff(idx) > gap)[0] + 1)
         out = []
@@ -208,7 +209,9 @@ class ICColumns:
             if run[-1] - run[0] + 1 <= max(gap, overread * run.size):
                 out.append(run)
                 continue
-            k = int(np.argmax(np.diff(run))) + 1
+            g = np.diff(run)
+            cand = np.where(g == g.max())[0]
+            k = int(cand[np.argmin(np.abs(cand - (run.size - 2) / 2))]) + 1
             todo += [run[k:], run[:k]]
         return sorted(out, key=lambda r: r[0])
 
