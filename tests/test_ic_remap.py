@@ -331,6 +331,36 @@ def test_cache_refuses_fill_values(grids, tmp_path):
         ic.close()
 
 
+def test_cache_packed_and_valid_range(grids, tmp_path):
+    """A packed field (integer with scale_factor) keeps its decoded values,
+    and values outside valid_range are refused, as direct reads do."""
+    path = str(tmp_path / 'packed.nc')
+    with nc.Dataset(grids['ic']) as a, nc.Dataset(path, 'w', format='NETCDF4') as b:
+        for d in a.dimensions.values():
+            b.createDimension(d.name, None if d.isunlimited() else len(d))
+        b.setncatts({k: a.getncattr(k) for k in a.ncattrs()})
+        for name, v in a.variables.items():
+            if name == 'qv':
+                w = b.createVariable(name, 'i4', v.dimensions)
+                w.scale_factor, w.add_offset = 1.0e-9, 0.0
+            else:
+                w = b.createVariable(name, v.dtype, v.dimensions)
+            w[:] = v[:]
+        b['tke'].valid_range = np.array([0.0, 10.0], np.float32)
+        b['tke'][0, 20, 2] = 50.0
+    ic = ICColumns(path)
+    try:
+        idx = np.arange(0, 15)
+        got = ICCache(ic, idx).gather(idx)['qv']
+        np.testing.assert_array_equal(got, ic.read_index(idx)['qv'])
+        assert got.max() > 1.0e-3
+        with pytest.raises(ValueError, match='tke'):
+            ICCache(ic, np.arange(15, 25))
+        ICCache(ic, np.array([0, 40]), gap_bytes=1 << 30)    # reads through column 20: fine
+    finally:
+        ic.close()
+
+
 def test_small_read_buffer_same_answer(grids, tmp_path):
     """A read buffer too small for one chunk's sources: one group per chunk,
     the same file bit for bit."""

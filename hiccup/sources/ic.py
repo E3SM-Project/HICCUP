@@ -336,43 +336,39 @@ class ICCache:
         idx = self.idx
         cuts = np.where(np.diff(idx) > gap)[0] + 1
         out = None
-        var.set_auto_mask(False)
-        fills = [float(getattr(var, a)) for a in ('_FillValue', 'missing_value')
-                 if a in var.ncattrs()]
-        try:
-            pos = 0
-            for run in np.split(idx, cuts):
-                a = 0
-                while a < run.size:
-                    c0 = int(run[a])
-                    b = int(np.searchsorted(run, c0 + piece, side='left'))
-                    c1 = int(run[b - 1]) + 1
-                    sl = tuple(0 if x == 'time' else slice(c0, c1) if x == col else slice(None)
-                               for x in dims)
-                    slab = np.asarray(var[sl])
-                    self.reads += 1
-                    self.bytes_read += slab.nbytes
-                    # the layout read gives: ncol first, then dim2 (winds), then the rest
-                    lead = [col] + (['dim2'] if 'dim2' in rest else [])
-                    slab = np.moveaxis(slab, [rest.index(x) for x in lead], range(len(lead)))
-                    sel = slab[run[a:b] - c0]
-                    self._check(sel, fills, name, c0, c1)
-                    if out is None:
-                        out = np.empty((idx.size,) + sel.shape[1:], var.dtype)
-                    out[pos:pos + b - a] = sel
-                    pos += b - a
-                    a = b
-        finally:
-            var.set_auto_mask(True)
+        pos = 0
+        lead = [col] + (['dim2'] if 'dim2' in rest else [])
+        for run in np.split(idx, cuts):
+            a = 0
+            while a < run.size:
+                c0 = int(run[a])
+                b = int(np.searchsorted(run, c0 + piece, side='left'))
+                c1 = int(run[b - 1]) + 1
+                sl = tuple(0 if x == 'time' else slice(c0, c1) if x == col else slice(None)
+                           for x in dims)
+                # decoded and masked as netCDF4 gives them, as ICColumns._values reads them;
+                # masked values in the read-through gaps are not looked at
+                slab = np.ma.asarray(var[sl])
+                self.reads += 1
+                self.bytes_read += slab.nbytes
+                # the layout read gives: ncol first, then dim2 (winds), then the rest
+                slab = np.moveaxis(slab, [rest.index(x) for x in lead], range(len(lead)))
+                sel = slab[run[a:b] - c0]
+                if np.ma.is_masked(sel):
+                    raise ValueError(f'{name}: missing values in columns {c0}:{c1}')
+                sel = np.ma.getdata(sel)
+                self._check(sel, name, c0, c1)
+                if out is None:
+                    out = np.empty((idx.size,) + sel.shape[1:], sel.dtype)
+                out[pos:pos + b - a] = sel
+                pos += b - a
+                a = b
         return out
 
     @staticmethod
-    def _check(a, fills, name, c0, c1):
-        bad = ~np.isfinite(a) | (np.abs(a) > 1.0e30)
-        for f in fills:
-            bad |= a == f
-        if bad.any():
-            raise ValueError(f'{name}: missing, non-finite or fill values in columns {c0}:{c1}')
+    def _check(a, name, c0, c1):
+        if not np.isfinite(a).all() or (np.abs(a) > 1.0e30).any():
+            raise ValueError(f'{name}: non-finite or fill values in columns {c0}:{c1}')
 
     def gather(self, uniq):
         """Columns uniq (sorted, a subset of idx) as ICColumns.read_index gives them."""
