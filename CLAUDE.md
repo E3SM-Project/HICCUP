@@ -24,6 +24,8 @@ hiccup/
   sstice.py       # SST and sea ice for docn (pure numpy)
   get.py          # downloads: ERA5 model levels from CDS, NOAA OISST
 scripts/          # download and GRIB conversion scripts, sbatch wrapper
+docs/method.md    # one-page method description; keep it in step with surface.py and column.py
+CHANGELOG.md      # release notes
 tests/            # pytest: kernels, surface regression, end to end
 files_vert/       # vertical coordinate files
 test_data/        # low-res ERA5 pressure-level data, ne30 topography, NOAA SST/ice

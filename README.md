@@ -6,12 +6,13 @@ HICCUP 1.x built each IC as a chain of whole-file steps: a precomputed map file,
 
 HICCUP 1.x stays available at the `v1.1.0` tag and on the `maint/v1` branch, which is also where nudging data, CAMS chemistry and perturbed ensembles live.
 
-This branch has phases 2 to 5 of the rewrite: EAMxx and EAM output from ERA5, IFS or MERRA-2, remapping an existing IC to another np4 grid, vertical-only and horizontal-only runs, `hiccup sstice` and `hiccup get`.
+[docs/method.md](docs/method.md) describes on one page what an IC file from HICCUP 2.0 contains and why. [CHANGELOG.md](CHANGELOG.md) lists what changed from 1.x.
 
 ## Install
 
 ```bash
-pip install ./            # numpy, numba, netCDF4, scipy
+pip install git+https://github.com/E3SM-Project/HICCUP@v2.0.0   # numpy, numba, netCDF4, scipy
+pip install ./                                                  # or from a clone
 ```
 
 On Perlmutter, E3SM-Unified already has all four dependencies, so `pip install --user ./` on top of it is enough.
@@ -123,6 +124,8 @@ hiccup get noaa-oisst --dir $SST --year 2011
 `hiccup get era5-ml` needs `pip install './[get]'` (the `ecmwf-datastores-client` package) and a CDS key in `~/.cdsapirc`. The GRIB to netCDF conversion uses the ecCodes command-line tools, which E3SM-Unified provides; without them, `scripts/grib_to_nc.sh` does the same step later. IFS analyses need MARS access through `scripts/request_ifs_ml.py`.
 
 ## Method
+
+In short, per target column (the full description is in [docs/method.md](docs/method.md)):
 
 1. **Horizontal**, from the regular lat-lon source grid to each target node, along the source levels. Bicubic (Keys) by default, bilinear with `--horiz bilinear`. Moisture, condensate and ozone are limited to the range of the surrounding 2x2 source points, so no new extremes or negative values appear. Winds are interpolated as 3D Cartesian vectors and projected back onto east and north, which stays correct near and across the poles.
 2. **Surface adjustment** to the model topography, the standardized `surface-adjust v1` (`hiccup/surface.py`). Where the model surface is above the source surface, ln p is interpolated in geopotential within the source column. Where it is below, ps comes from extrapolating the source surface virtual temperature at 6.5 K/km, capped at 290.5 K (Trenberth et al. 1993), and T below the source surface follows the same profile, so ps and T stay hydrostatically consistent. Near the ground the winds are looked up at a terrain-following pressure, blending to plain pressure matching over the lowest 150 hPa (`--wind-tf-depth`, 0 for pressure matching).
