@@ -173,9 +173,11 @@ class ICColumns:
         return None, None
 
     def coords(self):
-        """Every source column's lat, lon [deg], for a horizontal remap: from
-        --src-topo when given, else from the IC itself. Where both have them
-        they must agree."""
+        """Every source column's lat, lon [deg], for a horizontal remap: the
+        IC's own, else those of --src-topo. Where both have them they must
+        agree (longitudes except at the poles). The IC's come first because
+        its longitudes define the east/north basis of its winds, which at a
+        pole can differ from the topography file's."""
         ic = self.lat_lon(0, self.ncol)
         topo = self.topo_lat_lon(0, self.ncol)
         if ic[0] is None and topo[0] is None:
@@ -189,22 +191,39 @@ class ICColumns:
                 raise ValueError(f'column {k} of {self.path} is at ({ic[0][k]:.6f}, '
                                  f'{ic[1][k]:.6f}), of --src-topo at ({topo[0][k]:.6f}, '
                                  f'{topo[1][k]:.6f}): --src-topo is not the IC\'s grid')
-        return topo if topo[0] is not None else ic
+        return ic if ic[0] is not None else topo
+
+    @staticmethod
+    def runs(idx, gap=16384, overread=4):
+        """Split sorted unique column indices into runs to read whole: no gap
+        inside a run is over gap columns, and a run spans at most overread
+        times its number of columns (or gap columns, if more), so scattered
+        indices never turn into one huge read. Runs too wide are split at
+        their largest gap."""
+        idx = np.asarray(idx, np.int64)
+        todo = np.split(idx, np.where(np.diff(idx) > gap)[0] + 1)
+        out = []
+        while todo:
+            run = todo.pop()
+            if run[-1] - run[0] + 1 <= max(gap, overread * run.size):
+                out.append(run)
+                continue
+            k = int(np.argmax(np.diff(run))) + 1
+            todo += [run[k:], run[:k]]
+        return sorted(out, key=lambda r: r[0])
 
     def read_index(self, idx, gap=16384):
         """Columns idx (sorted, unique) as read gives them, plus their lat,
-        lon (from coords' source). Columns are read in runs of nearby indices
-        (gaps up to gap columns are read through), since the columns one
-        block of targets needs sit close together in a space-filling order."""
-        idx = np.asarray(idx, np.int64)
-        cut = np.where(np.diff(idx) > gap)[0] + 1
+        lon (as coords picks them). Columns are read in runs of nearby
+        indices (see runs), since the columns one block of targets needs sit
+        close together in a space-filling order."""
         parts = []
-        for run in np.split(idx, cut):
+        for run in self.runs(idx, gap):
             c0, c1 = int(run[0]), int(run[-1]) + 1
             d = self.read(c0, c1)
-            la, lo = self.topo_lat_lon(c0, c1)
+            la, lo = self.lat_lon(c0, c1)
             if la is None:
-                la, lo = self.lat_lon(c0, c1)
+                la, lo = self.topo_lat_lon(c0, c1)
             d['lat'], d['lon'] = la, lo
             sel = run - c0
             parts.append({k: np.ascontiguousarray(x[sel]) for k, x in d.items()})

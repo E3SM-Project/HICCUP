@@ -17,11 +17,14 @@ nearby source columns. Which weights depends on the local resolution:
       that the target cannot hold is averaged rather than aliased.
 
 Spacing is sqrt(area per node), estimated the same way on both grids: from
-the radius that holds the K_SPACING nearest nodes of a tree over every
-SPACING_STRIDE-th node, so the estimate is smoothed over about 128 nodes
-(the spacing of GLL nodes varies within an element) and is the same for two
-identical grids. On different grids at the same resolution the ratio of the
-two estimates stays within about 15% of 1.
+the radius that holds the K_SPACING nearest nodes of a tree over about one
+in SPACING_STRIDE nodes, so the estimate is smoothed over about 500 nodes
+(the spacing of GLL nodes varies within an element). The subsample is
+picked by a hash of each node's position, not its index, so two copies of a
+grid in any column order give the same spacing, a ratio of exactly 1, and so
+the linear fit, which copies a source node that a target sits on. (Where the
+target is coarser, nodes they share are still averaged, as nested grids such
+as ne16 to ne8 need.)
 
 Weights come back in CSR form (ptr, col, w) for blocks of target columns,
 sized so that the number of (target, source) pairs stays near a budget; the
@@ -34,7 +37,7 @@ from numba import njit, prange
 from scipy.spatial import cKDTree
 
 K_FIT = 8              # source neighbours in the local linear fit
-K_SPACING = 32         # subsampled neighbours that set the local spacing of either grid
+K_SPACING = 128        # subsampled neighbours that set the local spacing of either grid
 SPACING_STRIDE = 4     # the spacing trees hold every SPACING_STRIDE-th node
 COARSE_RATIO = 1.3     # target / source spacing above which the Gaussian average is used
 GAUSS_SIGMA = 0.5      # Gaussian width [target spacings]
@@ -110,6 +113,20 @@ def fit_weights(p, sxyz, idx, dist, w):
             w[c, j] = wt[j] * (c0 + c1 * xs[j] + c2 * ys[j])
 
 
+def position_hash(xyz):
+    """A 64-bit hash of each point's position (rounded to about 6 mm), the
+    same whatever order the points come in."""
+    q = np.round(xyz * 1.0e9).astype(np.int64).view(np.uint64)
+    with np.errstate(over='ignore'):
+        h = q[:, 0] * np.uint64(0x9E3779B97F4A7C15)
+        h ^= q[:, 1] * np.uint64(0xC2B2AE3D27D4EB4F) + (h >> np.uint64(29))
+        h ^= q[:, 2] * np.uint64(0x165667B19E3779F9) + (h >> np.uint64(31))
+        h ^= h >> np.uint64(33)
+        h *= np.uint64(0xFF51AFD7ED558CCD)
+        h ^= h >> np.uint64(33)
+    return h
+
+
 # --------------------------------------------------------------------------------------------------
 # Neighbour search
 class Remap:
@@ -125,19 +142,28 @@ class Remap:
         self.tree = cKDTree(self.sxyz, copy_data=False, balanced_tree=False, compact_nodes=False)
         self.kfit = min(K_FIT, self.nsrc)
         ntgt = np.asarray(tgt_lat).size
-        st = self._stride(ntgt)
-        self.spc = [self._spacing_tree(self.sxyz[::self._stride(self.nsrc)], self.nsrc),
-                    self._spacing_tree(to_xyz(np.asarray(tgt_lat)[::st], np.asarray(tgt_lon)[::st]),
-                                       ntgt)]
+        tlat, tlon = np.asarray(tgt_lat), np.asarray(tgt_lon)
+        self.spc = [self._spacing_tree(lambda a, b: self.sxyz[a:b], self.nsrc),
+                    self._spacing_tree(lambda a, b: to_xyz(tlat[a:b], tlon[a:b]), ntgt)]
 
     @staticmethod
     def _stride(n):
         return max(1, min(SPACING_STRIDE, n // (4 * K_SPACING)))
 
-    def _spacing_tree(self, xyz, n):
-        """(tree, k, stride) for the spacing of a grid of n nodes from its
-        subsample xyz (every _stride(n)-th node)."""
+    def _spacing_tree(self, get, n, block=4_000_000):
+        """(tree, k, stride) for the spacing of a grid of n nodes, over the
+        nodes whose position hash falls in one of stride bins. get(a, b) gives
+        the xyz of nodes a:b; the grid is hashed in blocks to bound memory."""
         stride = self._stride(n)
+        if stride > 1:
+            parts = []
+            for a in range(0, n, block):
+                x = get(a, min(a + block, n))
+                parts.append(x[position_hash(x) % np.uint64(stride) == 0])
+            xyz = np.concatenate(parts)
+            stride = n / xyz.shape[0]           # the sample's actual thinning
+        else:
+            xyz = get(0, n)
         xyz = np.ascontiguousarray(xyz)
         return (cKDTree(xyz, balanced_tree=False, compact_nodes=False),
                 min(K_SPACING, xyz.shape[0]), stride)

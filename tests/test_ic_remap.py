@@ -10,6 +10,7 @@ import pytest
 
 from hiccup import unstructured
 from hiccup.ic import make_config, make_ic
+from hiccup.sources.ic import ICColumns
 
 from synthetic import make_era5_ml, np4_grid
 from test_ic import DATE, HOUR, VERT, config, quiet
@@ -64,6 +65,27 @@ def test_same_grid_is_identity():
     out, ncoarse = remap_all(r, lat, lon, f)
     assert ncoarse == 0
     np.testing.assert_array_equal(out, f)
+
+
+def test_same_grid_in_another_order_is_identity():
+    """The spacing estimate depends on positions only, so a target grid that
+    is the source grid in another column order still copies every node."""
+    lat, lon = np4_grid(8)
+    perm = np.random.default_rng(2).permutation(lat.size)
+    r = unstructured.Remap(lat, lon, lat[perm], lon[perm])
+    f = np.random.default_rng(0).standard_normal((lat.size, 3))
+    out, ncoarse = remap_all(r, lat[perm], lon[perm], f)
+    assert ncoarse == 0
+    np.testing.assert_array_equal(out, f[perm])
+
+
+def test_read_runs_bound_the_span():
+    sparse = np.arange(1000) * 10000                  # every gap under 16384
+    runs = ICColumns.runs(sparse)
+    assert all(r[-1] - r[0] + 1 <= max(16384, 4 * r.size) for r in runs)
+    np.testing.assert_array_equal(np.concatenate(runs), sparse)
+    dense = np.sort(np.random.default_rng(0).choice(10 ** 6, 5 * 10 ** 5, replace=False))
+    assert len(ICColumns.runs(dense)) == 1
 
 
 def test_linear_fit_second_order():
@@ -224,3 +246,23 @@ def test_source_without_coordinates(grids, tmp_path):
     with pytest.raises(ValueError, match='columns'):
         make_ic(str(tmp_path / 'z.nc'), remap_config(grids, 12, src_topo=grids[4]), task=0,
                 ntasks=1, log=quiet)
+
+
+def test_winds_use_the_ic_longitudes_at_the_poles(grids, tmp_path):
+    """At a pole the longitude sets the basis of U and V, so the IC's own
+    longitude is used even where --src-topo gives another one there."""
+    topo = str(tmp_path / 'topo_pole.nc')
+    shutil.copy(grids[8], topo)
+    with nc.Dataset(topo, 'a') as t:
+        pole = np.where(np.abs(t['lat_d'][:]) > 89.9999)[0]
+        assert pole.size == 2                         # ne8: a node on each pole
+        t['lon_d'][pole] = (t['lon_d'][pole] + 90.0) % 360.0
+    ic = ICColumns(grids['ic'], topo)
+    try:
+        lat, lon = ic.coords()
+        with nc.Dataset(grids['ic']) as f:
+            np.testing.assert_array_equal(lon, f['lon'][:])
+        cols = ic.read_index(pole)
+        np.testing.assert_array_equal(cols['lon'], lon[pole])
+    finally:
+        ic.close()
