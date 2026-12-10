@@ -162,10 +162,10 @@ def parser():
                    help='--horiz kdtree: GB of source columns each task holds in memory; a '
                         'task reads the source columns its chunks need once per buffer-full '
                         '(default 32)')
-    i.add_argument('--read-gap', type=float, default=64.0,
+    i.add_argument('--read-gap', type=float, default=4.0,
                    help='--horiz kdtree: MB (per variable) of unneeded source columns read through '
                         'rather than starting a new read; larger means fewer, bigger reads '
-                        '(default 64)')
+                        '(default 4)')
     i.add_argument('--stripe-count', type=int, default=32,
                    help='Lustre OSTs to stripe a new output file over, with 16 MiB stripes '
                         '(default 32; 0 keeps the directory default; ignored off Lustre)')

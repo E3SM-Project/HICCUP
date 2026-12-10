@@ -2,6 +2,7 @@
 IC to IC horizontal remap (--source ic --horiz kdtree): the unstructured
 weights, and end-to-end runs between np4 grids.
 """
+import re
 import shutil
 
 import netCDF4 as nc
@@ -370,7 +371,7 @@ def test_small_read_buffer_same_answer(grids, tmp_path):
     assert make_ic(b, remap_config(grids, 12), task=0, ntasks=1, log=logs.append,
                    buffer_gb=1e-6) == 0
     nchunk = -(-len(np4_grid(12)[0]) // 700)
-    assert sum('found in' in s for s in logs) == nchunk
+    assert sum(bool(re.search(r'chunks \d+-\d+: ', s)) for s in logs) == nchunk
     with nc.Dataset(a) as x, nc.Dataset(b) as y:
         for v in CORE + ('nc', 'tke', 'w_int', 'ps'):
             np.testing.assert_array_equal(x[v][:], y[v][:], err_msg=v)
@@ -382,3 +383,34 @@ def test_task_chunks_contiguous():
         got = [task_chunks(n, t, nt, True) for t in range(nt)]
         assert sum(got, []) == list(range(n))
         assert sorted(sum([task_chunks(n, t, nt) for t in range(nt)], [])) == list(range(n))
+
+
+def test_task_chunks_balanced_by_weight():
+    from hiccup.ic import task_chunks
+    w = [10, 10, 10, 10, 1, 1, 1, 1]
+    got = [task_chunks(8, t, 2, True, w) for t in range(2)]
+    assert got == [[0, 1], [2, 3, 4, 5, 6, 7]]
+    for nt in (1, 3, 5, 9):
+        got = [task_chunks(8, t, nt, True, w) for t in range(nt)]
+        assert sum(got, []) == list(range(8))
+
+
+def test_split_groups_has_no_small_tail():
+    from hiccup.ic import split_groups
+    fps = [np.arange(k * 1000, (k + 1) * 1000) for k in range(9)]
+    colb = 1.0e3                                       # 1000 columns = 1 MB
+    assert split_groups(fps, colb, 8.0e-3) == [list(range(9))]       # 9 MB within 1.25 x 8 MB
+    assert split_groups(fps, colb, 4.0e-3) == [[0, 1, 2], [3, 4, 5], [6, 7, 8]]
+    assert len(split_groups(fps, colb, 1.0e-6)) == 9
+    sizes = [len(g) for g in split_groups(fps[:7], colb, 3.0e-3)]     # 7 into 3: no 1-chunk tail
+    assert sum(sizes) == 7 and len(sizes) == 3 and min(sizes) == 2
+
+
+@pytest.mark.parametrize('tne', [4, 12])
+def test_chunk_weights_count_source_columns(tne):
+    from hiccup.ic import chunk_ranges, chunk_weights
+    sl, so = np4_grid(8)
+    tl, to = np4_grid(tne)
+    r = unstructured.Remap(sl, so, tl, to)
+    w = chunk_weights(r, tl, to, chunk_ranges(tl.size, 300), sample=4)
+    assert abs(w.sum() / sl.size - 1.0) < 0.2         # the chunks cover the globe once
