@@ -13,7 +13,7 @@ The reason for the rewrite was the CONUS RRM grids. HICCUP 1.x built an IC as a 
 - **Model-level input by default.** ERA5 and IFS on 137 levels and MERRA-2 on 72, with pressure-level input still supported. This is where most of the gain in hydrostatic consistency comes from.
 - **No map file for the horizontal step.** Bicubic interpolation by default, bilinear as an option, with weights from the source grid spacing. The conservative map that 1.x used by default, which imprinted the reanalysis grid onto fine target grids, is gone.
 - **A standardized surface adjustment**, `surface-adjust v1`, recorded in every output file and callable on plain arrays (`hiccup.surface.adjust_columns`). It keeps ps and T below the reanalysis surface on one hydrostatic profile, and it looks up near-surface winds at a terrain-following pressure. See [docs/method.md](docs/method.md).
-- **Built-in check.** Every output is checked on sampled columns, including the 500 hPa height against the reanalysis, and the result is stored in the file.
+- **Built-in check.** Every output is checked on sampled columns, and the result is stored in the file. The check includes the 500 hPa height against the reanalysis when a pressure-level reference file is available, and reports it as skipped otherwise.
 - **IC to IC remapping** between any two np4 grids (`--source ic`), carrying every prognostic field of a spun-up state, and vertical-only or horizontal-only runs (`--horiz none`, `--vert same`).
 - **EAM v3 output** (`--target eam`) alongside EAMxx.
 - **`hiccup sstice`** for the data-ocean SST and sea-ice file (NOAA OISST or ERA5), and **`hiccup get`** for ERA5 model-level and NOAA OISST downloads.
