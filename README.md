@@ -68,7 +68,7 @@ No mode flag is needed. `--horiz` and `--vert` each say what changes, and either
 | Vertical only | `none` | levels file | An IC moved from L80 to L128 on the same grid |
 | IC to IC | `kdtree` (default for `--source ic`) | levels file or `same` | A spun-up IC moved to another np4 grid |
 
-A vertical-only run reads an existing EAMxx or EAM IC (`--source ic --atm IC.nc`) that is on the `--topo` grid. The surface adjustment still runs: with `--src-topo` the same file as `--topo`, ps is unchanged, and with a different smoothing of the same grid, ps moves to the new surface. `--src-topo` is the topography file the source IC was made for; it can be left out only for ICs that HICCUP 2 made, whose `phis` is `PHIS_d`. (A HICCUP 1.x IC's `phis` is the remapped reanalysis surface, up to 2 km off.)
+A vertical-only run reads an existing EAMxx or EAM IC (`--source ic --atm IC.nc`) that is on the `--topo` grid. The surface adjustment still runs: with `--src-topo` the same file as `--topo`, ps is unchanged to round-off (about 1e-10 Pa, so not bit for bit), and with a different smoothing of the same grid, ps moves to the new surface. `--src-topo` is the topography file the source IC was made for; it can be left out only for ICs that HICCUP 2 made, whose `phis` is `PHIS_d`. (A HICCUP 1.x IC's `phis` is the remapped reanalysis surface, up to 2 km off.)
 
 ```bash
 hiccup ic --source ic --atm IC_L80.nc --src-topo topo.nc --topo topo.nc \
