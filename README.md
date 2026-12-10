@@ -95,7 +95,7 @@ hiccup ic --source ic --atm ne1024_IC.nc --src-topo ne1024_topo.nc --topo conus_
           --out conus_1024x2_IC.nc
 ```
 
-Every task builds the tree over the whole source, which took about 5 s and 0.65 GB per 10 M source columns in a local test (one core, unbalanced build); the log reports the time and memory of each run. Targets are processed in blocks of about 8 x `--chunk` (target, source) pairs, and each block reads only the source columns it needs.
+Every task builds the tree over the whole source (on Perlmutter, 23 s and 4.5 GB for an ne1024 source). For an IC to IC run each task takes a contiguous range of chunks, so its targets form a compact region, and reads the source columns that region needs once, before it starts on those chunks: each variable in a few large reads, reading through gaps of up to `--read-gap` MB (default 64) rather than starting a new read, and keeping only the needed columns, in the file's precision. Reading the columns each block needed as it went turned out to be bound by the number of reads on Perlmutter's file systems. If the needed columns do not fit in `--read-buffer` GB per task (default 32), the task's chunks are taken in groups that do. The log reports, for each group, how many source columns it needed, the time to find them, the time to read them, the number of reads and the bytes read; a chunk's `compute` time no longer includes reads.
 
 ## SST and sea ice
 

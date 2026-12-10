@@ -45,7 +45,8 @@ def cmd_ic(a, p):
         p.error(str(e))
     log = lambda s: print(s, flush=True)
     return make_ic(a.out, cfg, task=a.task, ntasks=a.ntasks, force=a.force, wait=a.wait,
-                   check=a.check, nsample=a.nsample, log=log, stripe=a.stripe_count)
+                   check=a.check, nsample=a.nsample, log=log, stripe=a.stripe_count,
+                   buffer_gb=a.read_buffer, gap_mb=a.read_gap)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -157,6 +158,14 @@ def parser():
     i.add_argument('--no-check', dest='check', action='store_false',
                    help='skip the check once every chunk is done')
     i.add_argument('--nsample', type=int, default=20000, help='columns to sample in the check')
+    i.add_argument('--read-buffer', type=float, default=32.0,
+                   help='--horiz kdtree: GB of source columns each task holds in memory; a '
+                        'task reads the source columns its chunks need once per buffer-full '
+                        '(default 32)')
+    i.add_argument('--read-gap', type=float, default=64.0,
+                   help='--horiz kdtree: MB (per variable) of unneeded source columns read through '
+                        'rather than starting a new read; larger means fewer, bigger reads '
+                        '(default 64)')
     i.add_argument('--stripe-count', type=int, default=32,
                    help='Lustre OSTs to stripe a new output file over, with 16 MiB stripes '
                         '(default 32; 0 keeps the directory default; ignored off Lustre)')
