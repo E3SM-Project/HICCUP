@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0 (unreleased)
+## 2.0.0
 
 HICCUP 2.0 is a rewrite. It makes the same kind of file as 1.x, an E3SM atmosphere IC from reanalysis plus an SST and sea-ice file for the data ocean, but it shares no code with 1.x. It is built around Ben Hillman's [eamxx-reanalysis-ic](https://github.com/brhillman/eamxx-reanalysis-ic), whose numerical kernels it uses as they stand. HICCUP 1.x stays available at tag `v1.1.0` and on branch `maint/v1`.
 
@@ -36,7 +36,6 @@ Nudging data, CAMS chemistry, perturbed ensembles, the FV and CESM paths, and th
 - An EAM v3 ne30 IC and a `hiccup sstice` file ran 5 days in E3SM; an L80 to L128 vertical-only IC passed the check.
 - An ne1024 IC moved to 1024x2 with `--source ic` passed the check, with surface pressure close to an IC made directly from ERA5.
 - Ben's uniform-grid EAMxx tests (ne30, ne120, ne256) are in his repository's `docs/comparison_with_hiccup.md`.
-- CONUS 1024x2 spin-up, 6 h EAMxx runs from a HICCUP 1.x bilinear IC and a 2.0 IC: *results to be added before the tag.*
 
 ### Credits
 

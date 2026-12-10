@@ -44,4 +44,4 @@ Every output carries `hiccup_version`, `surface_adjust_method`, the interpolatio
 
 On uniform ne30 to ne256 grids, Ben found the model-level ICs hydrostatically much tighter than HICCUP 1.x ICs, and EAMxx starting from them with a smaller surface pressure tendency, especially over high terrain. The gap was larger at higher resolution. Forecast errors from all the ICs converged within 6 to 12 hours, so the benefit is in the first hours of a run, not in forecast skill. Where model and reanalysis surfaces differ by more than a few hundred meters, the old surface adjustment left a systematic error in the 500 hPa height that the new one removes.
 
-These results come from one date (2011-05-19 18Z). The CONUS RRM grids, where the terrain is steepest, were tested in 6 hour EAMxx runs at 1024x2 before the 2.0 release; see the release notes. Real-data runs so far have used ERA5; the IFS and MERRA-2 readers have seen much less use.
+These results come from one date (2011-05-19 18Z). Real-data runs so far have used ERA5; the IFS and MERRA-2 readers have seen much less use.
