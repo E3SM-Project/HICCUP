@@ -24,7 +24,7 @@ from hiccup.check import run_check
 from hiccup import unstructured
 from hiccup.pipeline import (load_source, process_chunk, process_ic_columns, process_ic_remap,
                              target_vert)
-from hiccup.sources.ic import ICColumns
+from hiccup.sources.ic import ICCache, ICColumns
 from hiccup.surface import SURFACE_ADJUST_METHOD
 from hiccup.targets import get_target
 from hiccup.writer import ColumnWriter, create_cdf5
@@ -39,6 +39,8 @@ REPORT_LEN = 8192
 POLL = 2.0   # seconds between checks while waiting on other tasks
 STRIPE_COUNT = 32   # Lustre OSTs for a new output file (0: directory default)
 PAIRS_PER_COLUMN = 8   # IC to IC: (target, source) pairs per --chunk column in one block
+READ_BUFFER_GB = 32.0   # IC to IC: source columns held in memory per task [GB]
+READ_GAP_MB = 64.0      # IC to IC: source gaps read through rather than skipped [MB per variable]
 
 
 # --------------------------------------------------------------------------------------------------
@@ -188,8 +190,9 @@ def create_output(out, cfg, run_id='', stripe=STRIPE_COUNT, log=print):
         try:
             if cfg['horiz'] == 'none' and ic.ncol != ncol:
                 raise ValueError(f'{cfg["atm"]} has {ic.ncol} columns, --topo has {ncol}')
-            if cfg['horiz'] == 'kdtree':
-                ic.coords()                     # refuse a source without coordinates now
+            if cfg['horiz'] == 'kdtree' and not ic.has_coords():
+                raise ValueError(f'{cfg["atm"]} has no lat, lon: give the source grid with '
+                                 '--src-topo')
             note = ic.check_time(cfg['date'], cfg['hour'])
             if note:
                 log(note)
@@ -361,7 +364,49 @@ class ChunkWriter:
         return waited
 
 
-def run_chunks(out, cfg, task, ntasks, log):
+def task_chunks(nchunk, task, ntasks, contiguous=False):
+    """Chunk numbers of a task: dealt round-robin, or with contiguous a
+    contiguous range (IC to IC, so that a task's targets form a compact
+    region and its source columns a compact set)."""
+    if contiguous:
+        return list(range(task * nchunk // ntasks, (task + 1) * nchunk // ntasks))
+    return list(range(task, nchunk, ntasks))
+
+
+def remap_groups(ic, remap, topo, todo, pairs, buffer_gb, task, log, gap_mb=READ_GAP_MB):
+    """IC to IC: yield (i, (c0, c1), reader) for the chunks todo, in groups
+    whose source columns fit in buffer_gb. For each group the source columns
+    all its chunks draw on are read once (hiccup.sources.ic.ICCache) and
+    reader serves them."""
+    colb = ICCache.column_bytes(ic)
+    group, union = [], None
+    t0 = time.time()
+
+    def flush(group, union, t_fp):
+        t1 = time.time()
+        cache = ICCache(ic, union, gap_bytes=int(gap_mb * 1e6))
+        log(f'task {task}: chunks {group[0][0]}-{group[-1][0]}: {union.size} source columns '
+            f'({cache.nbytes / 1e9:.1f} GB) found in {t_fp:.1f} s, '
+            f'read in {time.time() - t1:.1f} s ({cache.reads} reads, {cache.bytes_read / 1e9:.1f} GB), rss {rss_gb():.1f} GB')
+        for i, c in group:
+            yield i, c, cache.gather
+
+    for i, (c0, c1) in todo:
+        lat = np.asarray(topo['lat_d'][c0:c1], np.float64)
+        lon = np.asarray(topo['lon_d'][c0:c1], np.float64)
+        fp = remap.footprint(lat, lon, pairs)
+        new = fp if union is None else np.union1d(union, fp)
+        if group and new.size * colb > buffer_gb * 1e9:
+            yield from flush(group, union, time.time() - t0)
+            t0 = time.time()
+            group, new = [], fp
+        group.append((i, (c0, c1)))
+        union = new
+    if group:
+        yield from flush(group, union, time.time() - t0)
+
+
+def run_chunks(out, cfg, task, ntasks, log, buffer_gb=READ_BUFFER_GB, gap_mb=READ_GAP_MB):
     """Fill this task's chunks that are not yet done. Returns how many it wrote."""
     target = get_target(cfg['target'], cfg['snow_to_ice'])
     with nc.Dataset(cfg['topo']) as t:
@@ -369,7 +414,8 @@ def run_chunks(out, cfg, task, ntasks, log):
     chunks = chunk_ranges(ncol, cfg['chunk'])
     w = ColumnWriter(out)
     done = w.read_flags('chunk_done')
-    mine = [(i, c) for i, c in enumerate(chunks) if i % ntasks == task]
+    kd = cfg['source'] == 'ic' and cfg['horiz'] == 'kdtree'
+    mine = [(i, chunks[i]) for i in task_chunks(len(chunks), task, ntasks, kd)]
     todo = [(i, c) for i, c in mine if not done[i]]
     log(f'task {task}/{ntasks}: {len(mine)} chunks, {len(todo)} to do')
     if not todo:
@@ -392,8 +438,13 @@ def run_chunks(out, cfg, task, ntasks, log):
     log(f'task {task}: {what} in {time.time() - t0:.0f} s, rss {rss_gb():.1f} GB')
     cw = ChunkWriter(w)
     prev = None
+    if remap is not None:
+        items = remap_groups(ic, remap, topo, todo, PAIRS_PER_COLUMN * cfg['chunk'], buffer_gb,
+                             task, log, gap_mb)
+    else:
+        items = ((i, c, None) for i, c in todo)
     try:
-        for i, (c0, c1) in todo:
+        for i, (c0, c1), reader in items:
             t1 = time.time()
             lat = np.asarray(topo['lat_d'][c0:c1], np.float64)
             lon = np.asarray(topo['lon_d'][c0:c1], np.float64)
@@ -406,7 +457,9 @@ def run_chunks(out, cfg, task, ntasks, log):
             elif remap is not None:
                 out_g, diag, ps_src = process_ic_remap(ic, remap, vert, lat, lon, phis,
                                                        cfg['wind_tf_depth'],
-                                                       PAIRS_PER_COLUMN * cfg['chunk'])
+                                                       PAIRS_PER_COLUMN * cfg['chunk'],
+                                                       reader=reader)
+                reader = None
             else:
                 same_columns(ic, c0, c1, lat, lon)
                 cols = ic.read(c0, c1)
@@ -502,14 +555,15 @@ def wait_for_chunks(out, wait, log):
 # --------------------------------------------------------------------------------------------------
 # Entry point
 def make_ic(out, cfg, task=None, ntasks=None, force=False, wait=1800.0, check=True,
-            nsample=20000, log=print, stripe=STRIPE_COUNT):
+            nsample=20000, log=print, stripe=STRIPE_COUNT, buffer_gb=READ_BUFFER_GB,
+            gap_mb=READ_GAP_MB):
     """Create, fill and check out. Returns 0 on success, 1 if the check
     failed, 2 if chunks are still missing when task 0 gives up waiting."""
     s_task, s_ntasks, run_id = slurm_task()
     task = s_task if task is None else task
     ntasks = s_ntasks if ntasks is None else ntasks
     cfg = prepare(out, cfg, task, ntasks, force, run_id, wait, log, stripe)
-    run_chunks(out, cfg, task, ntasks, log)
+    run_chunks(out, cfg, task, ntasks, log, buffer_gb, gap_mb)
     if task != 0:
         return 0
     missing = wait_for_chunks(out, wait, log)

@@ -208,17 +208,19 @@ def interp_ic_columns(ic, src, ptr, col, w, lat, lon):
 
 
 def process_ic_remap(ic, remap, vert, lat, lon, phis, wind_tf_depth=15000.0, budget=8_000_000,
-                     log=None):
+                     log=None, reader=None):
     """IC columns remapped horizontally to target columns lat, lon [deg] with
     surface phis, then through the column pipeline (process_ic_columns).
     remap is a hiccup.unstructured.Remap over the IC's grid and the target
     grid. Targets go in blocks of about budget (target, source) pairs, and
-    each block reads only the source columns it needs. Returns (out, diag,
+    each block takes the source columns it needs from reader (default
+    ic.read_index; hiccup ic passes ICCache.gather). Returns (out, diag,
     ps_src) as process_ic_columns does."""
+    reader = ic.read_index if reader is None else reader
     outs, diags, pss = [], [], []
     for a, b, ptr, col, w, ncoarse in remap.blocks(lat, lon, budget):
         uniq, loc = np.unique(col, return_inverse=True)
-        src = ic.read_index(uniq)
+        src = reader(uniq)
         cols = interp_ic_columns(ic, src, ptr, loc.astype(np.int64), w, lat[a:b], lon[a:b])
         del src
         o, d, p = process_ic_columns(ic, cols, vert, phis[a:b], wind_tf_depth)

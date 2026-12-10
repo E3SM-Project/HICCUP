@@ -172,6 +172,12 @@ class ICColumns:
                 return self._read(la, c0, c1), self._read(lo, c0, c1)
         return None, None
 
+    def has_coords(self):
+        """Whether the IC or --src-topo gives the source columns' lat, lon."""
+        v = self.ds.variables
+        return (self.topo is not None or ('lat' in v and 'lon' in v)
+                or ('lat_d' in v and 'lon_d' in v))
+
     def coords(self):
         """Every source column's lat, lon [deg], for a horizontal remap: the
         IC's own, else those of --src-topo. Where both have them they must
@@ -270,3 +276,117 @@ class ICColumns:
         if d != want or s != int(hour) * 3600:
             raise ValueError(f'{self.path} is at {d} {s} s, not {want} {int(hour) * 3600} s')
         return None
+
+
+# --------------------------------------------------------------------------------------------------
+# Source cache
+class ICCache:
+    """The source columns idx (sorted, unique) of an IC, read once and held
+    in memory, for IC to IC runs. The columns that a task's targets need are
+    scattered over the file in many short pieces, and on a parallel file
+    system the number of reads, not the bytes, sets the time: so the pieces
+    are merged across gaps up to gap_bytes (per variable), each variable is
+    read in slabs of at most piece_bytes, and only the needed columns are
+    kept, in the file's own precision. gather then serves any subset as
+    ICColumns.read_index would, with the same values bit for bit."""
+
+    def __init__(self, ic, idx, gap_bytes=64 << 20, piece_bytes=512 << 20):
+        self.ic = ic
+        self.idx = np.asarray(idx, np.int64)
+        if self.idx.size == 0:
+            raise ValueError('ICCache: no columns to read')
+        self.reads = 0
+        self.bytes_read = 0
+        ds, topo = ic.ds, ic.topo
+        n = ic.names
+        fields = [(k, ds, n[k]) for k in ('t', 'qv', 'qc', 'qi', 'o3', 'ps')]
+        fields += [('winds', ds, WINDS)] if ic.has_winds else [('u', ds, 'U'), ('v', ds, 'V')]
+        fields += [('phis', topo, 'PHIS_d')] if topo is not None else [('phis', ds, n['phis'])]
+        fields += [(e[0], ds, e[0]) for e in ic.extras]
+        for la, lo in (('lat', 'lon'), ('lat_d', 'lon_d')):
+            if la in ds.variables and lo in ds.variables:
+                fields += [('lat', ds, la), ('lon', ds, lo)]
+                break
+        else:
+            fields += [('lat', topo, 'lat_d'), ('lon', topo, 'lon_d')]
+        self.data = {}
+        for key, d, name in fields:
+            self.data[key] = self._load(d[name], name, gap_bytes, piece_bytes)
+        self.nbytes = sum(a.nbytes for a in self.data.values())
+
+    @staticmethod
+    def column_bytes(ic):
+        """Bytes one source column takes in the cache (an estimate for budgets)."""
+        total = 0
+        for name, var in ic.ds.variables.items():
+            if 'ncol' in var.dimensions and var.dtype.kind == 'f':
+                total += var.dtype.itemsize * int(np.prod([len(ic.ds.dimensions[x])
+                                                           for x in var.dimensions
+                                                           if x not in ('time', 'ncol')]))
+        return total
+
+    def _load(self, var, name, gap_bytes, piece_bytes):
+        dims = list(var.dimensions)
+        rest = [x for x in dims if x != 'time']
+        col = 'ncol_d' if 'ncol_d' in rest else 'ncol'          # --src-topo: ncol_d
+        other = [len(var.group().dimensions[x]) for x in rest if x != col]
+        per_col = max(1, var.dtype.itemsize * int(np.prod(other)))
+        gap = max(1, gap_bytes // per_col)
+        piece = max(1, piece_bytes // per_col)
+        idx = self.idx
+        cuts = np.where(np.diff(idx) > gap)[0] + 1
+        out = None
+        var.set_auto_mask(False)
+        fills = [float(getattr(var, a)) for a in ('_FillValue', 'missing_value')
+                 if a in var.ncattrs()]
+        try:
+            pos = 0
+            for run in np.split(idx, cuts):
+                a = 0
+                while a < run.size:
+                    c0 = int(run[a])
+                    b = int(np.searchsorted(run, c0 + piece, side='left'))
+                    c1 = int(run[b - 1]) + 1
+                    sl = tuple(0 if x == 'time' else slice(c0, c1) if x == col else slice(None)
+                               for x in dims)
+                    slab = np.asarray(var[sl])
+                    self.reads += 1
+                    self.bytes_read += slab.nbytes
+                    # the layout read gives: ncol first, then dim2 (winds), then the rest
+                    lead = [col] + (['dim2'] if 'dim2' in rest else [])
+                    slab = np.moveaxis(slab, [rest.index(x) for x in lead], range(len(lead)))
+                    sel = slab[run[a:b] - c0]
+                    self._check(sel, fills, name, c0, c1)
+                    if out is None:
+                        out = np.empty((idx.size,) + sel.shape[1:], var.dtype)
+                    out[pos:pos + b - a] = sel
+                    pos += b - a
+                    a = b
+        finally:
+            var.set_auto_mask(True)
+        return out
+
+    @staticmethod
+    def _check(a, fills, name, c0, c1):
+        bad = ~np.isfinite(a) | (np.abs(a) > 1.0e30)
+        for f in fills:
+            bad |= a == f
+        if bad.any():
+            raise ValueError(f'{name}: missing, non-finite or fill values in columns {c0}:{c1}')
+
+    def gather(self, uniq):
+        """Columns uniq (sorted, a subset of idx) as ICColumns.read_index gives them."""
+        loc = np.searchsorted(self.idx, uniq)
+        if not np.array_equal(self.idx[np.minimum(loc, self.idx.size - 1)], uniq):
+            raise ValueError('ICCache.gather: columns outside the cache')
+        out = {}
+        for key, a in self.data.items():
+            x = np.asarray(a[loc], np.float64)
+            if key == 'winds':
+                out['u'] = np.ascontiguousarray(x[:, 0])
+                out['v'] = np.ascontiguousarray(x[:, 1])
+            else:
+                out[key] = np.ascontiguousarray(x)
+        if self.ic.model == 'eamxx':
+            out['o3'] = out['o3'] * (MWO3 / MWDRY)        # volume -> mass mixing ratio
+        return out

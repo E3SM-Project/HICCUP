@@ -199,6 +199,11 @@ class Remap:
             yield a, b, ptr, col, w, int(coarse[a:b].sum())
             a = b
 
+    def footprint(self, lat, lon, budget):
+        """Sorted unique source columns that targets lat, lon [deg] draw on."""
+        parts = [np.unique(col) for *_, col, _, _ in self.blocks(lat, lon, budget)]
+        return parts[0] if len(parts) == 1 else np.unique(np.concatenate(parts))
+
     def _weights(self, p, d, i, coarse, h_t, h_s, budget):
         n = p.shape[0]
         fit = np.where(~coarse)[0]

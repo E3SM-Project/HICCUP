@@ -10,7 +10,7 @@ import pytest
 
 from hiccup import unstructured
 from hiccup.ic import make_config, make_ic
-from hiccup.sources.ic import ICColumns
+from hiccup.sources.ic import ICCache, ICColumns
 
 from synthetic import make_era5_ml, np4_grid
 from test_ic import DATE, HOUR, VERT, config, quiet
@@ -269,3 +269,86 @@ def test_winds_use_the_ic_longitudes_at_the_poles(grids, tmp_path):
         np.testing.assert_array_equal(cols['lon'], lon[pole])
     finally:
         ic.close()
+
+
+# --------------------------------------------------------------------------------------------------
+# Source reads
+def winds_ic(src, path):
+    """A copy of an EAMxx IC with U and V as one horiz_winds (time, ncol, dim2, lev)
+    variable, as EAMxx model output has them."""
+    with nc.Dataset(src) as a, nc.Dataset(path, 'w', format='NETCDF4') as b:
+        for d in a.dimensions.values():
+            b.createDimension(d.name, None if d.isunlimited() else len(d))
+        b.createDimension('dim2', 2)
+        b.setncatts({k: a.getncattr(k) for k in a.ncattrs()})
+        for name, v in a.variables.items():
+            if name not in ('U', 'V'):
+                b.createVariable(name, v.dtype, v.dimensions)[:] = v[:]
+        w = b.createVariable('horiz_winds', 'f4', ('time', 'ncol', 'dim2', 'lev'))
+        w[0] = np.stack([a['U'][0], a['V'][0]], axis=1)
+    return path
+
+
+@pytest.mark.parametrize('kind', ['eamxx', 'eam', 'winds', 'src_topo'])
+def test_cache_matches_direct_reads(grids, tmp_path, kind):
+    path, topo = grids['ic'], None
+    if kind == 'eam':
+        path = str(tmp_path / 'eam.nc')
+        cfg = config(dict(src_dir=str(grids['dir'] / 'src'), topo=grids[8]), target='eam')
+        assert make_ic(path, cfg, task=0, ntasks=1, log=quiet) == 0
+    elif kind == 'winds':
+        path = winds_ic(grids['ic'], str(tmp_path / 'winds.nc'))
+    elif kind == 'src_topo':
+        topo = grids[8]
+    ic = ICColumns(path, topo)
+    try:
+        rng = np.random.default_rng(3)
+        idx = np.sort(rng.choice(ic.ncol, 900, replace=False))
+        sub = idx[::3]
+        want = ic.read_index(sub)
+        for gap, piece in [(1, 1), (4096, 65536), (64 << 20, 512 << 20)]:
+            cache = ICCache(ic, idx, gap_bytes=gap, piece_bytes=piece)
+            got = cache.gather(sub)
+            assert sorted(got) == sorted(want)
+            for k in want:
+                np.testing.assert_array_equal(got[k], want[k], err_msg=f'{kind} {k} {gap}')
+        assert ICCache(ic, idx, gap_bytes=1).reads > ICCache(ic, idx).reads
+    finally:
+        ic.close()
+
+
+def test_cache_refuses_fill_values(grids, tmp_path):
+    holes = str(tmp_path / 'holes.nc')
+    shutil.copy(grids['ic'], holes)
+    with nc.Dataset(holes, 'a') as f:
+        f['tke'][0, 10, 3] = 9.96921e36
+    ic = ICColumns(holes)
+    try:
+        ICCache(ic, np.arange(5))                     # column 10 not read
+        with pytest.raises(ValueError, match='tke'):
+            ICCache(ic, np.arange(5, 15))
+    finally:
+        ic.close()
+
+
+def test_small_read_buffer_same_answer(grids, tmp_path):
+    """A read buffer too small for one chunk's sources: one group per chunk,
+    the same file bit for bit."""
+    a, b = str(tmp_path / 'big.nc'), str(tmp_path / 'small.nc')
+    logs = []
+    assert make_ic(a, remap_config(grids, 12), task=0, ntasks=1, log=quiet) == 0
+    assert make_ic(b, remap_config(grids, 12), task=0, ntasks=1, log=logs.append,
+                   buffer_gb=1e-6) == 0
+    nchunk = -(-len(np4_grid(12)[0]) // 700)
+    assert sum('found in' in s for s in logs) == nchunk
+    with nc.Dataset(a) as x, nc.Dataset(b) as y:
+        for v in CORE + ('nc', 'tke', 'w_int', 'ps'):
+            np.testing.assert_array_equal(x[v][:], y[v][:], err_msg=v)
+
+
+def test_task_chunks_contiguous():
+    from hiccup.ic import task_chunks
+    for n, nt in [(72, 8), (10, 3), (2, 4)]:
+        got = [task_chunks(n, t, nt, True) for t in range(nt)]
+        assert sum(got, []) == list(range(n))
+        assert sorted(sum([task_chunks(n, t, nt) for t in range(nt)], [])) == list(range(n))
