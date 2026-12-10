@@ -80,3 +80,28 @@ def make_era5_ml(src_dir, date='2011-05-19', hour=18, nlev=30, dlat=2.0, seed=0)
 
     np.savetxt(stem + '.ab.txt', np.column_stack([ah, bh]), fmt='%.15g')
     return stem
+
+
+def np4_grid(ne):
+    """lat, lon [deg] of the unique GLL nodes of an ne x ne np4 cubed sphere
+    (equiangular gnomonic), in element order as E3SM numbers its columns."""
+    gll = np.array([-1.0, -1.0 / np.sqrt(5.0), 1.0 / np.sqrt(5.0), 1.0])
+    edges = np.linspace(-np.pi / 4, np.pi / 4, ne + 1)
+    pts = []
+    for face in range(6):
+        for j in range(ne):
+            for i in range(ne):
+                a = edges[i] + 0.5 * (gll + 1.0) * (edges[i + 1] - edges[i])
+                b = edges[j] + 0.5 * (gll + 1.0) * (edges[j + 1] - edges[j])
+                A, B = np.meshgrid(np.tan(a), np.tan(b), indexing='xy')
+                one = np.ones_like(A)
+                x, y, z = [(one, A, B), (-A, one, B), (-one, -A, B), (A, -one, B),
+                           (-B, A, one), (B, A, -one)][face]
+                p = np.stack([x, y, z], -1).reshape(-1, 3)
+                pts.append(p / np.linalg.norm(p, axis=1)[:, None])
+    p = np.concatenate(pts)
+    _, first = np.unique(np.round(p, 10), axis=0, return_index=True)
+    p = p[np.sort(first)]
+    lat = np.rad2deg(np.arcsin(np.clip(p[:, 2], -1, 1)))
+    lon = np.rad2deg(np.arctan2(p[:, 1], p[:, 0])) % 360.0
+    return lat, lon

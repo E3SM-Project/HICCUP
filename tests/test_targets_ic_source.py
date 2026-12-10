@@ -158,7 +158,7 @@ def test_refusals(ics, tmp_path):
         ic_config(ics, ics['eamxx'], vert='same')
     with pytest.raises(ValueError, match='needs --source ic'):
         config(ics['inputs'], horiz='none')
-    with pytest.raises(ValueError, match='--horiz none for now'):
+    with pytest.raises(ValueError, match='takes --horiz kdtree'):
         ic_config(ics, ics['eamxx'], horiz='bicubic')
     with pytest.raises(ValueError, match='hybrid levels'):
         make_config(source='era5-pl', atm='a', sfc='s', topo='t', vert='same', date=DATE,

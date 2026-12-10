@@ -6,7 +6,8 @@ column pipeline as reanalysis columns: surface adjustment to the target
 PHIS_d, vertical remap, state adjustment. Columns are read one chunk at a time
 (the file can be far larger than memory), so unlike the lat-lon readers this
 one does not return a Source; ICColumns.read gives the columns of a chunk
-directly.
+directly, and ICColumns.read_index the scattered columns that a block of
+targets on another grid needs (--horiz kdtree, hiccup.unstructured).
 
 Fields:
   core   T, U, V, qv, qc, qi, o3 (as mass mixing ratio), ps, under either
@@ -170,6 +171,46 @@ class ICColumns:
             if la in self.ds.variables and lo in self.ds.variables:
                 return self._read(la, c0, c1), self._read(lo, c0, c1)
         return None, None
+
+    def coords(self):
+        """Every source column's lat, lon [deg], for a horizontal remap: from
+        --src-topo when given, else from the IC itself. Where both have them
+        they must agree."""
+        ic = self.lat_lon(0, self.ncol)
+        topo = self.topo_lat_lon(0, self.ncol)
+        if ic[0] is None and topo[0] is None:
+            raise ValueError(f'{self.path} has no lat, lon: give the source grid with --src-topo')
+        if ic[0] is not None and topo[0] is not None:
+            dlon = np.abs((ic[1] - topo[1] + 180.0) % 360.0 - 180.0)
+            bad = ((np.abs(ic[0] - topo[0]) > 1.0e-4)
+                   | ((dlon > 1.0e-4) & (np.abs(topo[0]) < 89.9999)))
+            if bad.any():
+                k = int(np.argmax(bad))
+                raise ValueError(f'column {k} of {self.path} is at ({ic[0][k]:.6f}, '
+                                 f'{ic[1][k]:.6f}), of --src-topo at ({topo[0][k]:.6f}, '
+                                 f'{topo[1][k]:.6f}): --src-topo is not the IC\'s grid')
+        return topo if topo[0] is not None else ic
+
+    def read_index(self, idx, gap=16384):
+        """Columns idx (sorted, unique) as read gives them, plus their lat,
+        lon (from coords' source). Columns are read in runs of nearby indices
+        (gaps up to gap columns are read through), since the columns one
+        block of targets needs sit close together in a space-filling order."""
+        idx = np.asarray(idx, np.int64)
+        cut = np.where(np.diff(idx) > gap)[0] + 1
+        parts = []
+        for run in np.split(idx, cut):
+            c0, c1 = int(run[0]), int(run[-1]) + 1
+            d = self.read(c0, c1)
+            la, lo = self.topo_lat_lon(c0, c1)
+            if la is None:
+                la, lo = self.lat_lon(c0, c1)
+            d['lat'], d['lon'] = la, lo
+            sel = run - c0
+            parts.append({k: np.ascontiguousarray(x[sel]) for k, x in d.items()})
+        if len(parts) == 1:
+            return parts[0]
+        return {k: np.concatenate([q[k] for q in parts]) for k in parts[0]}
 
     def read(self, c0, c1):
         """Columns c0:c1: dict with generic t, u, v, qv, qc, qi, o3 [n, nlev]

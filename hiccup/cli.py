@@ -117,7 +117,8 @@ def parser():
     i.add_argument('--out', required=True, help='output IC file (CDF5)')
     i.add_argument('--source', choices=sources.SOURCES + ['ic'], required=True,
                    help='source and level type (model levels preferred); ic: an existing EAMxx '
-                        'or EAM IC file (--atm), on the target grid (--horiz none)')
+                        'or EAM IC file (--atm), on any np4 grid (--horiz kdtree) or on the '
+                        'target grid (--horiz none)')
     i.add_argument('--src-dir', help='directory with source files named as the download '
                    'scripts write them; --atm, --sfc, --ab, --ref-pl override single files')
     i.add_argument('--atm', help='3D fields (netCDF); MERRA-2: the whole file; ic: the IC file')
@@ -132,8 +133,11 @@ def parser():
     i.add_argument('--date', required=True, help='YYYY-MM-DD')
     i.add_argument('--hour', required=True, type=int)
     i.add_argument('--target', choices=TARGETS, default='eamxx')
-    i.add_argument('--horiz', choices=['bicubic', 'bilinear', 'none'], default='bicubic',
-                   help='horizontal interpolation; none: the source is an IC on the target grid')
+    i.add_argument('--horiz', choices=['bicubic', 'bilinear', 'kdtree', 'none'],
+                   help='horizontal interpolation (default bicubic; kdtree for --source ic): '
+                        'kdtree: local linear fit, or a Gaussian average where the target is '
+                        'coarser, from an IC on another grid; none: the source is an IC on the '
+                        'target grid')
     i.add_argument('--wind-tf-depth', type=float, default=15000.0,
                    help='U/V: depth [Pa] over which the vertical lookup blends from terrain-following '
                         '(at the surface) to pressure matching; 0 = pressure matching (default 15000). '

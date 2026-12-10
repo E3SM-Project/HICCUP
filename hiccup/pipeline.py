@@ -7,7 +7,7 @@ process_chunk on any Source it has built.
 import netCDF4 as nc
 import numpy as np
 
-from hiccup import column, horiz
+from hiccup import column, horiz, unstructured
 from hiccup.constants import P0_DEFAULT
 from hiccup.sources import FIELDS, SNOW, read_source
 
@@ -180,3 +180,54 @@ def process_ic_columns(ic, cols, vert, phis, wind_tf_depth=15000.0):
                             out['ps'], kind == 'tracer', res)
         out[name] = res
     return out, diag, ps_src
+
+
+def interp_ic_columns(ic, src, ptr, col, w, lat, lon):
+    """Source IC columns src (hiccup.sources.ic.ICColumns.read_index, rows
+    indexed by col) at target columns lat, lon [deg], with CSR weights from
+    hiccup.unstructured. Returns a dict shaped like ICColumns.read: tracers
+    and the extra tracers limited to the range of their source nodes, winds
+    as vectors, ps through ln ps, the rest plain."""
+    n = ptr.size - 1
+
+    def scalar(f, clip):
+        f = np.ascontiguousarray(f.reshape(f.shape[0], -1))
+        out = np.empty((n, f.shape[1]))
+        unstructured.apply_scalar(f, ptr, col, w, clip, out)
+        return out
+
+    tracers = {'qv', 'qc', 'qi', 'o3'} | {e[0] for e in ic.extras if e[2] == 'tracer'}
+    cols = {'ps': np.exp(scalar(np.log(src['ps']), False)[:, 0]),
+            'phis': scalar(src['phis'], False)[:, 0]}
+    cols['u'], cols['v'] = np.empty((n, src['u'].shape[1])), np.empty((n, src['v'].shape[1]))
+    unstructured.apply_wind(src['u'], src['v'], src['lat'], src['lon'], ptr, col, w, lat, lon,
+                            cols['u'], cols['v'])
+    for k in ['t', 'qv', 'qc', 'qi', 'o3'] + [e[0] for e in ic.extras]:
+        cols[k] = scalar(src[k], k in tracers)
+    return cols
+
+
+def process_ic_remap(ic, remap, vert, lat, lon, phis, wind_tf_depth=15000.0, budget=8_000_000,
+                     log=None):
+    """IC columns remapped horizontally to target columns lat, lon [deg] with
+    surface phis, then through the column pipeline (process_ic_columns).
+    remap is a hiccup.unstructured.Remap over the IC's grid and the target
+    grid. Targets go in blocks of about budget (target, source) pairs, and
+    each block reads only the source columns it needs. Returns (out, diag,
+    ps_src) as process_ic_columns does."""
+    outs, diags, pss = [], [], []
+    for a, b, ptr, col, w, ncoarse in remap.blocks(lat, lon, budget):
+        uniq, loc = np.unique(col, return_inverse=True)
+        src = ic.read_index(uniq)
+        cols = interp_ic_columns(ic, src, ptr, loc.astype(np.int64), w, lat[a:b], lon[a:b])
+        del src
+        o, d, p = process_ic_columns(ic, cols, vert, phis[a:b], wind_tf_depth)
+        outs.append(o)
+        diags.append(d)
+        pss.append(p)
+        if log is not None:
+            log(f'  targets {a}:{b}: {uniq.size} source columns, {ncoarse} by Gaussian average')
+    if len(outs) == 1:
+        return outs[0], diags[0], pss[0]
+    out = {k: np.concatenate([o[k] for o in outs]) for k in outs[0]}
+    return out, np.concatenate(diags), np.concatenate(pss)
