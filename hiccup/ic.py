@@ -405,14 +405,19 @@ def split_groups(fps, colb, buffer_gb, overflow=READ_OVERFLOW):
     total = np.unique(np.concatenate(fps)).size if len(fps) > 1 else fps[0].size
     limit = buffer_gb * 1e9 / colb
     ngroup = 1 if total <= overflow * limit else int(np.ceil(total / limit))
-    target = total / ngroup
     cap = overflow * limit if ngroup == 1 else limit
-    groups, cur, union = [], [], None
+    groups, cur, union, done = [], [], None, 0
     for k, fp in enumerate(fps):
         new = fp if union is None else np.union1d(union, fp)
-        if cur and (new.size > cap or (union.size >= target and len(groups) < ngroup - 1)):
-            groups.append(cur)
-            cur, new = [], fp
+        if cur:
+            # the target spreads what is left over the groups left, so early groups
+            # rounding up cannot leave a small last one
+            left = ngroup - len(groups)
+            target = (total - done) / left if left > 1 else np.inf
+            if new.size > cap or abs(new.size - target) > abs(union.size - target):
+                groups.append(cur)
+                done += union.size
+                cur, new = [], fp
         cur.append(k)
         union = new
     groups.append(cur)

@@ -402,6 +402,8 @@ def test_split_groups_has_no_small_tail():
     assert split_groups(fps, colb, 8.0e-3) == [list(range(9))]       # 9 MB within 1.25 x 8 MB
     assert split_groups(fps, colb, 4.0e-3) == [[0, 1, 2], [3, 4, 5], [6, 7, 8]]
     assert len(split_groups(fps, colb, 1.0e-6)) == 9
+    sizes = [len(g) for g in split_groups(fps[:7], colb, 3.0e-3)]     # 7 into 3: no 1-chunk tail
+    assert sum(sizes) == 7 and len(sizes) == 3 and min(sizes) == 2
 
 
 @pytest.mark.parametrize('tne', [4, 12])
