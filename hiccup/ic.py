@@ -21,7 +21,9 @@ import numpy as np
 
 from hiccup import __version__
 from hiccup.check import run_check
-from hiccup.pipeline import load_source, process_chunk, process_ic_columns, target_vert
+from hiccup import unstructured
+from hiccup.pipeline import (load_source, process_chunk, process_ic_columns, process_ic_remap,
+                             target_vert)
 from hiccup.sources.ic import ICColumns
 from hiccup.surface import SURFACE_ADJUST_METHOD
 from hiccup.targets import get_target
@@ -36,6 +38,7 @@ STATUS_LEN = 16
 REPORT_LEN = 8192
 POLL = 2.0   # seconds between checks while waiting on other tasks
 STRIPE_COUNT = 32   # Lustre OSTs for a new output file (0: directory default)
+PAIRS_PER_COLUMN = 8   # IC to IC: (target, source) pairs per --chunk column in one block
 
 
 # --------------------------------------------------------------------------------------------------
@@ -56,12 +59,15 @@ def git_rev():
 
 
 def make_config(target='eamxx', source=None, atm=None, sfc=None, ab=None, topo=None, vert=None,
-                date=None, hour=None, horiz='bicubic', wind_tf_depth=15000.0, snow_to_ice=True,
+                date=None, hour=None, horiz=None, wind_tf_depth=15000.0, snow_to_ice=True,
                 chunk=1_000_000, ref=None, src_topo=None):
     """Run configuration with absolute paths, as stored in the output file.
     vert 'same' keeps the source's hybrid levels; horiz 'none' takes the
-    source columns as they are (an IC on the target grid). An IC source
-    never adds snow to ice (its qi is the model's own)."""
+    source columns as they are (an IC on the target grid), 'kdtree' remaps an
+    IC from another grid (the default for an IC source; bicubic for the
+    rest). An IC source never adds snow to ice (its qi is the model's own)."""
+    if horiz is None:
+        horiz = 'kdtree' if source == 'ic' else 'bicubic'
     path = lambda f: os.path.abspath(f) if f else None
     cfg = dict(target=target, source=source, atm=path(atm), sfc=path(sfc), ab=path(ab),
                topo=path(topo), vert=vert if vert == 'same' else path(vert), date=date,
@@ -83,9 +89,11 @@ def validate_config(cfg):
         raise ValueError('--horiz none with --vert same would only copy the source')
     if horiz == 'none' and src != 'ic':
         raise ValueError('--horiz none needs --source ic (an IC file on the target grid)')
-    if src == 'ic' and horiz != 'none':
-        raise ValueError('--source ic works with --horiz none for now (vertical-only runs); '
-                         'IC to IC horizontal remap is not in this version yet')
+    if src == 'ic' and horiz not in ('none', 'kdtree'):
+        raise ValueError('--source ic takes --horiz kdtree (an IC on another grid) or none '
+                         '(an IC on the target grid)')
+    if horiz == 'kdtree' and src != 'ic':
+        raise ValueError('--horiz kdtree is for --source ic (an IC on another np4 grid)')
     if vert == 'same' and src not in HYBRID_SOURCES:
         raise ValueError('--vert same needs a source on hybrid levels '
                          f'({", ".join(HYBRID_SOURCES)})')
@@ -109,6 +117,12 @@ def method_text(cfg):
         horiz = ('no horizontal interpolation (source IC columns on the target grid; fields '
                  'other than T, U, V, q, condensate, ozone carried over: mixing ratios and '
                  'number concentrations like the tracers, others like T)')
+    elif cfg['horiz'] == 'kdtree':
+        horiz = (f'horizontal remap from the source IC\'s nodes: {unstructured.METHOD}; '
+                 'moisture/condensate/ozone and other mixing ratios limited to the range of '
+                 'their source nodes; winds as 3D vectors; fields other than T, U, V, q, '
+                 'condensate, ozone carried over, mixing ratios and number concentrations '
+                 'like the tracers, others like T')
     else:
         horiz = (f'horizontal {cfg["horiz"]} along source levels (moisture/condensate/ozone '
                  'limited to local 2x2 range; winds as 3D vectors)')
@@ -172,8 +186,10 @@ def create_output(out, cfg, run_id='', stripe=STRIPE_COUNT, log=print):
     if cfg['source'] == 'ic':
         ic = open_ic(cfg)
         try:
-            if ic.ncol != ncol:
+            if cfg['horiz'] == 'none' and ic.ncol != ncol:
                 raise ValueError(f'{cfg["atm"]} has {ic.ncol} columns, --topo has {ncol}')
+            if cfg['horiz'] == 'kdtree':
+                ic.coords()                     # refuse a source without coordinates now
             note = ic.check_time(cfg['date'], cfg['hour'])
             if note:
                 log(note)
@@ -361,9 +377,12 @@ def run_chunks(out, cfg, task, ntasks, log):
         return 0
     t0 = time.time()
     ic = src = None
+    remap = None
     if cfg['source'] == 'ic':
         ic = open_ic(cfg)
         what = 'IC opened'
+        if cfg['horiz'] == 'kdtree':
+            remap = build_remap(ic, cfg['topo'], task, log)
     else:
         src = load_source(cfg['source'], cfg['atm'], cfg['sfc'], cfg['ab'], cfg['hour'],
                           cfg['snow_to_ice'], log, cfg['date'])
@@ -384,6 +403,10 @@ def run_chunks(out, cfg, task, ntasks, log):
             if ic is None:
                 out_g, diag, ps_src = process_chunk(src, vert, lat, lon, phis,
                                                     cfg['horiz'] == 'bicubic', cfg['wind_tf_depth'])
+            elif remap is not None:
+                out_g, diag, ps_src = process_ic_remap(ic, remap, vert, lat, lon, phis,
+                                                       cfg['wind_tf_depth'],
+                                                       PAIRS_PER_COLUMN * cfg['chunk'])
             else:
                 same_columns(ic, c0, c1, lat, lon)
                 cols = ic.read(c0, c1)
@@ -418,6 +441,23 @@ def run_chunks(out, cfg, task, ntasks, log):
                 ic.close()
     log(f'task {task}: done in {time.time() - t0:.0f} s')
     return len(todo)
+
+
+def build_remap(ic, topo, task, log):
+    """KD-trees over the IC's columns and the target grid, with the time
+    and memory they took in the log (the tree is the part of an IC to IC run
+    that grows with the source)."""
+    t0 = time.time()
+    slat, slon = ic.coords()
+    with nc.Dataset(topo) as t:
+        tlat = np.asarray(t['lat_d'][:], np.float64)
+        tlon = np.asarray(t['lon_d'][:], np.float64)
+    t1 = time.time()
+    remap = unstructured.Remap(slat, slon, tlat, tlon)
+    del slat, slon, tlat, tlon
+    log(f'task {task}: KD-tree over {remap.nsrc} source columns: coordinates read in '
+        f'{t1 - t0:.0f} s, trees built in {time.time() - t1:.0f} s, rss {rss_gb():.1f} GB')
+    return remap
 
 
 def same_columns(ic, c0, c1, lat, lon, tol=1.0e-4):

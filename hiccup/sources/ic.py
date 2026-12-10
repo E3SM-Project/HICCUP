@@ -6,7 +6,8 @@ column pipeline as reanalysis columns: surface adjustment to the target
 PHIS_d, vertical remap, state adjustment. Columns are read one chunk at a time
 (the file can be far larger than memory), so unlike the lat-lon readers this
 one does not return a Source; ICColumns.read gives the columns of a chunk
-directly.
+directly, and ICColumns.read_index the scattered columns that a block of
+targets on another grid needs (--horiz kdtree, hiccup.unstructured).
 
 Fields:
   core   T, U, V, qv, qc, qi, o3 (as mass mixing ratio), ps, under either
@@ -170,6 +171,68 @@ class ICColumns:
             if la in self.ds.variables and lo in self.ds.variables:
                 return self._read(la, c0, c1), self._read(lo, c0, c1)
         return None, None
+
+    def coords(self):
+        """Every source column's lat, lon [deg], for a horizontal remap: the
+        IC's own, else those of --src-topo. Where both have them they must
+        agree (longitudes except at the poles). The IC's come first because
+        its longitudes define the east/north basis of its winds, which at a
+        pole can differ from the topography file's."""
+        ic = self.lat_lon(0, self.ncol)
+        topo = self.topo_lat_lon(0, self.ncol)
+        if ic[0] is None and topo[0] is None:
+            raise ValueError(f'{self.path} has no lat, lon: give the source grid with --src-topo')
+        if ic[0] is not None and topo[0] is not None:
+            dlon = np.abs((ic[1] - topo[1] + 180.0) % 360.0 - 180.0)
+            bad = ((np.abs(ic[0] - topo[0]) > 1.0e-4)
+                   | ((dlon > 1.0e-4) & (np.abs(topo[0]) < 89.9999)))
+            if bad.any():
+                k = int(np.argmax(bad))
+                raise ValueError(f'column {k} of {self.path} is at ({ic[0][k]:.6f}, '
+                                 f'{ic[1][k]:.6f}), of --src-topo at ({topo[0][k]:.6f}, '
+                                 f'{topo[1][k]:.6f}): --src-topo is not the IC\'s grid')
+        return ic if ic[0] is not None else topo
+
+    @staticmethod
+    def runs(idx, gap=16384, overread=4):
+        """Split sorted unique column indices into runs to read whole: no gap
+        inside a run is over gap columns, and a run spans at most overread
+        times its number of columns (or gap columns, if more), so scattered
+        indices never turn into one huge read. Runs too wide are split at
+        their largest gap, the one nearest the middle among equal gaps, so
+        evenly spaced indices are bisected rather than peeled one at a time."""
+        idx = np.asarray(idx, np.int64)
+        todo = np.split(idx, np.where(np.diff(idx) > gap)[0] + 1)
+        out = []
+        while todo:
+            run = todo.pop()
+            if run[-1] - run[0] + 1 <= max(gap, overread * run.size):
+                out.append(run)
+                continue
+            g = np.diff(run)
+            cand = np.where(g == g.max())[0]
+            k = int(cand[np.argmin(np.abs(cand - (run.size - 2) / 2))]) + 1
+            todo += [run[k:], run[:k]]
+        return sorted(out, key=lambda r: r[0])
+
+    def read_index(self, idx, gap=16384):
+        """Columns idx (sorted, unique) as read gives them, plus their lat,
+        lon (as coords picks them). Columns are read in runs of nearby
+        indices (see runs), since the columns one block of targets needs sit
+        close together in a space-filling order."""
+        parts = []
+        for run in self.runs(idx, gap):
+            c0, c1 = int(run[0]), int(run[-1]) + 1
+            d = self.read(c0, c1)
+            la, lo = self.lat_lon(c0, c1)
+            if la is None:
+                la, lo = self.topo_lat_lon(c0, c1)
+            d['lat'], d['lon'] = la, lo
+            sel = run - c0
+            parts.append({k: np.ascontiguousarray(x[sel]) for k, x in d.items()})
+        if len(parts) == 1:
+            return parts[0]
+        return {k: np.concatenate([q[k] for q in parts]) for k in parts[0]}
 
     def read(self, c0, c1):
         """Columns c0:c1: dict with generic t, u, v, qv, qc, qi, o3 [n, nlev]

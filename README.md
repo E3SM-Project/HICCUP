@@ -6,15 +6,15 @@ HICCUP 1.x built each IC as a chain of whole-file steps: a precomputed map file,
 
 HICCUP 1.x stays available at the `v1.1.0` tag and on the `maint/v1` branch, which is also where nudging data, CAMS chemistry and perturbed ensembles live.
 
-This branch has phases 2 to 4 of the rewrite: EAMxx and EAM output from ERA5, IFS or MERRA-2, vertical-only runs from an existing IC, horizontal-only runs that keep the source levels, `hiccup sstice` and `hiccup get`. Remapping an IC to another grid (IC to IC horizontal remap) is still to come.
+This branch has phases 2 to 5 of the rewrite: EAMxx and EAM output from ERA5, IFS or MERRA-2, remapping an existing IC to another np4 grid, vertical-only and horizontal-only runs, `hiccup sstice` and `hiccup get`.
 
 ## Install
 
 ```bash
-pip install ./            # numpy, numba, netCDF4
+pip install ./            # numpy, numba, netCDF4, scipy
 ```
 
-On Perlmutter, E3SM-Unified already has all three dependencies, so `pip install --user ./` on top of it is enough.
+On Perlmutter, E3SM-Unified already has all four dependencies, so `pip install --user ./` on top of it is enough.
 
 ## Make an IC
 
@@ -66,8 +66,9 @@ No mode flag is needed. `--horiz` and `--vert` each say what changes, and either
 | Full remap | `bicubic` (default) or `bilinear` | levels file | Reanalysis to a model IC |
 | Horizontal only | `bicubic` or `bilinear` | `same` | Reanalysis on its own model levels |
 | Vertical only | `none` | levels file | An IC moved from L80 to L128 on the same grid |
+| IC to IC | `kdtree` (default for `--source ic`) | levels file or `same` | A spun-up IC moved to another np4 grid |
 
-A vertical-only run reads an existing EAMxx or EAM IC (`--source ic --atm IC.nc`) that is on the `--topo` grid. The surface adjustment still runs: with `--src-topo` the same file as `--topo`, ps is unchanged, and with a different smoothing of the same grid, ps moves to the new surface. `--src-topo` is the topography file the source IC was made for; it can be left out only for ICs that HICCUP 2 made, whose `phis` is `PHIS_d`. (A HICCUP 1.x IC's `phis` is the remapped reanalysis surface, up to 2 km off.)
+A vertical-only run reads an existing EAMxx or EAM IC (`--source ic --atm IC.nc`) that is on the `--topo` grid. The surface adjustment still runs: with `--src-topo` the same file as `--topo`, ps is unchanged to round-off (about 1e-10 Pa, so not bit for bit), and with a different smoothing of the same grid, ps moves to the new surface. `--src-topo` is the topography file the source IC was made for; it can be left out only for ICs that HICCUP 2 made, whose `phis` is `PHIS_d`. (A HICCUP 1.x IC's `phis` is the remapped reanalysis surface, up to 2 km off.)
 
 ```bash
 hiccup ic --source ic --atm IC_L80.nc --src-topo topo.nc --topo topo.nc \
@@ -78,6 +79,23 @@ hiccup ic --source ic --atm IC_L80.nc --src-topo topo.nc --topo topo.nc \
 Fields beyond T, U, V, q, condensate and ozone, such as P3 number concentrations, rime or TKE in a spun-up EAMxx state, are carried over when the source and target are the same model: every `(ncol, lev)` and `(ncol, ilev)` field, mixing ratios and number concentrations (units kg/kg, 1/kg, #/kg, mol/mol) through the mass-conserving remap, everything else linear in ln p. Fields that describe the levels themselves (`p_mid`, `pseudo_density`, `z_int` and the like) are dropped, since they follow from the new ps and levels. The date in the IC (`date`, `datesec`) must match `--date` and `--hour`.
 
 `--vert same` keeps the source's hybrid levels (ERA5/IFS model levels, MERRA-2 model levels, or an IC's). `--horiz none --vert same` is refused, since it would only copy the file.
+
+### IC to IC
+
+`--source ic --horiz kdtree` moves an existing IC to another np4 grid, such as an ne1024 state onto a CONUS RRM. The source nodes go into a KD-tree (scipy) on the unit sphere, so no grid file, map or element connectivity is needed: only the source's coordinates (its own `lat`, `lon`, or `lat_d`, `lon_d` from `--src-topo`) and the target topography. Each target column is a weighted sum of nearby source columns:
+
+- Where the target is about as fine as the source or finer, a local linear fit: weighted least squares of a + bx + cy over the 8 nearest source nodes in the tangent plane at the target. It is second-order accurate, and a target that sits on a source node copies it, so remapping onto the source's own grid gives the same answer as `--horiz none`.
+- Where the target spacing is more than 1.3 times the source spacing, a Gaussian-weighted average of the source nodes within 1.5 target spacings (width 0.5 target spacings), so detail the target cannot hold is averaged out rather than aliased. The spacing of each grid is estimated locally, so an RRM source or target switches method where its resolution changes.
+
+Mixing ratios and number concentrations are limited to the range of their source nodes, winds go as 3D vectors, and ps as ln ps. After that the columns go through the same surface adjustment, vertical remap and carried-over fields as a vertical-only run, so `--src-topo` has the same role and the same rule (required unless HICCUP 2 made the IC).
+
+```bash
+hiccup ic --source ic --atm ne1024_IC.nc --src-topo ne1024_topo.nc --topo conus_1024x2_topo.nc \
+          --vert files_vert/L128_for_E3SMv4_c20260820.nc --date 2011-05-19 --hour 18 \
+          --out conus_1024x2_IC.nc
+```
+
+Every task builds the tree over the whole source, which took about 5 s and 0.65 GB per 10 M source columns in a local test (one core, unbalanced build); the log reports the time and memory of each run. Targets are processed in blocks of about 8 x `--chunk` (target, source) pairs, and each block reads only the source columns it needs.
 
 ## SST and sea ice
 
