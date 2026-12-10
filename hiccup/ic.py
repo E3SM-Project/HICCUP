@@ -40,7 +40,9 @@ POLL = 2.0   # seconds between checks while waiting on other tasks
 STRIPE_COUNT = 32   # Lustre OSTs for a new output file (0: directory default)
 PAIRS_PER_COLUMN = 8   # IC to IC: (target, source) pairs per --chunk column in one block
 READ_BUFFER_GB = 32.0   # IC to IC: source columns held in memory per task [GB]
-READ_GAP_MB = 64.0      # IC to IC: source gaps read through rather than skipped [MB per variable]
+READ_GAP_MB = 4.0       # IC to IC: source gaps read through rather than skipped [MB per variable]
+READ_OVERFLOW = 1.25    # IC to IC: a task's sources stay in one group up to this x --read-buffer
+BALANCE_SAMPLE = 32     # IC to IC: every n-th target sampled to estimate each chunk's sources
 
 
 # --------------------------------------------------------------------------------------------------
@@ -364,46 +366,86 @@ class ChunkWriter:
         return waited
 
 
-def task_chunks(nchunk, task, ntasks, contiguous=False):
+def task_chunks(nchunk, task, ntasks, contiguous=False, weights=None):
     """Chunk numbers of a task: dealt round-robin, or with contiguous a
     contiguous range (IC to IC, so that a task's targets form a compact
-    region and its source columns a compact set)."""
-    if contiguous:
+    region and its source columns a compact set). With weights (one per
+    chunk) the contiguous ranges split the total weight evenly instead of
+    the chunk count."""
+    if not contiguous:
+        return list(range(task, nchunk, ntasks))
+    if weights is None:
         return list(range(task * nchunk // ntasks, (task + 1) * nchunk // ntasks))
-    return list(range(task, nchunk, ntasks))
+    cum = np.concatenate([[0.0], np.cumsum(np.asarray(weights, np.float64))])
+    mid = 0.5 * (cum[:-1] + cum[1:])               # a chunk goes where its middle falls
+    edges = cum[-1] * np.arange(ntasks + 1) / ntasks
+    owner = np.minimum(np.searchsorted(edges, mid, side='right') - 1, ntasks - 1)
+    return [int(i) for i in np.where(owner == task)[0]]
+
+
+def chunk_weights(remap, tlat, tlon, chunks, sample=BALANCE_SAMPLE):
+    """Estimated source columns each chunk draws on: the chunk's area in
+    source nodes, sum of (target spacing / source spacing)^2 over every
+    sample-th target, times sample. The same on every task (same inputs,
+    same arithmetic)."""
+    w = np.empty(len(chunks))
+    for k, (c0, c1) in enumerate(chunks):
+        p = unstructured.to_xyz(tlat[c0:c1:sample], tlon[c0:c1:sample])
+        h_s, h_t = remap.spacing(p)
+        w[k] = float(np.mean((h_t / h_s) ** 2)) * (c1 - c0)
+    return w
+
+
+def split_groups(fps, colb, buffer_gb, overflow=READ_OVERFLOW):
+    """Split a task's chunks (their footprints fps, in order) into
+    contiguous groups whose source columns fit in buffer_gb, of about equal
+    size, so no group is a small leftover that reads as much as a big one.
+    One group if everything fits in overflow x buffer_gb. Returns lists of
+    positions in fps."""
+    total = np.unique(np.concatenate(fps)).size if len(fps) > 1 else fps[0].size
+    limit = buffer_gb * 1e9 / colb
+    ngroup = 1 if total <= overflow * limit else int(np.ceil(total / limit))
+    target = total / ngroup
+    cap = overflow * limit if ngroup == 1 else limit
+    groups, cur, union = [], [], None
+    for k, fp in enumerate(fps):
+        new = fp if union is None else np.union1d(union, fp)
+        if cur and (new.size > cap or (union.size >= target and len(groups) < ngroup - 1)):
+            groups.append(cur)
+            cur, new = [], fp
+        cur.append(k)
+        union = new
+    groups.append(cur)
+    return groups
 
 
 def remap_groups(ic, remap, topo, todo, pairs, buffer_gb, task, log, gap_mb=READ_GAP_MB):
     """IC to IC: yield (i, (c0, c1), reader) for the chunks todo, in groups
-    whose source columns fit in buffer_gb. For each group the source columns
-    all its chunks draw on are read once (hiccup.sources.ic.ICCache) and
-    reader serves them."""
-    colb = ICCache.column_bytes(ic)
-    group, union = [], None
+    whose source columns fit in buffer_gb (split_groups). For each group the
+    source columns all its chunks draw on are read once
+    (hiccup.sources.ic.ICCache) and reader serves them."""
     t0 = time.time()
-
-    def flush(group, union, t_fp):
-        t1 = time.time()
-        cache = ICCache(ic, union, gap_bytes=int(gap_mb * 1e6))
-        log(f'task {task}: chunks {group[0][0]}-{group[-1][0]}: {union.size} source columns '
-            f'({cache.nbytes / 1e9:.1f} GB) found in {t_fp:.1f} s, '
-            f'read in {time.time() - t1:.1f} s ({cache.reads} reads, {cache.bytes_read / 1e9:.1f} GB), rss {rss_gb():.1f} GB')
-        for i, c in group:
-            yield i, c, cache.gather
-
+    fps = []
     for i, (c0, c1) in todo:
         lat = np.asarray(topo['lat_d'][c0:c1], np.float64)
         lon = np.asarray(topo['lon_d'][c0:c1], np.float64)
-        fp = remap.footprint(lat, lon, pairs)
-        new = fp if union is None else np.union1d(union, fp)
-        if group and new.size * colb > buffer_gb * 1e9:
-            yield from flush(group, union, time.time() - t0)
-            t0 = time.time()
-            group, new = [], fp
-        group.append((i, (c0, c1)))
-        union = new
-    if group:
-        yield from flush(group, union, time.time() - t0)
+        fps.append(remap.footprint(lat, lon, pairs))
+    groups = split_groups(fps, ICCache.column_bytes(ic), buffer_gb)
+    log(f'task {task}: source columns of {len(todo)} chunks found in {time.time() - t0:.1f} s; '
+        f'{len(groups)} read group(s)')
+    for g in groups:
+        union = fps[g[0]] if len(g) == 1 else np.unique(np.concatenate([fps[k] for k in g]))
+        for k in g:
+            fps[k] = None
+        t1 = time.time()
+        cache = ICCache(ic, union, gap_bytes=int(gap_mb * 1e6))
+        log(f'task {task}: chunks {todo[g[0]][0]}-{todo[g[-1]][0]}: {union.size} source columns '
+            f'({cache.nbytes / 1e9:.1f} GB) read in {time.time() - t1:.1f} s ({cache.reads} reads, '
+            f'{cache.bytes_read / 1e9:.1f} GB), rss {rss_gb():.1f} GB')
+        del union
+        for k in g:
+            yield todo[k][0], todo[k][1], cache.gather
+        del cache
 
 
 def run_chunks(out, cfg, task, ntasks, log, buffer_gb=READ_BUFFER_GB, gap_mb=READ_GAP_MB):
@@ -415,21 +457,36 @@ def run_chunks(out, cfg, task, ntasks, log, buffer_gb=READ_BUFFER_GB, gap_mb=REA
     w = ColumnWriter(out)
     done = w.read_flags('chunk_done')
     kd = cfg['source'] == 'ic' and cfg['horiz'] == 'kdtree'
-    mine = [(i, chunks[i]) for i in task_chunks(len(chunks), task, ntasks, kd)]
-    todo = [(i, c) for i, c in mine if not done[i]]
-    log(f'task {task}/{ntasks}: {len(mine)} chunks, {len(todo)} to do')
-    if not todo:
+    if kd and all(done):
+        log(f'task {task}/{ntasks}: every chunk is done')
         w.close()
         return 0
     t0 = time.time()
-    ic = src = None
-    remap = None
-    if cfg['source'] == 'ic':
+    weights = None
+    if kd:
         ic = open_ic(cfg)
+        remap, tlat, tlon = build_remap(ic, cfg['topo'], task, log)
+        t1 = time.time()
+        weights = chunk_weights(remap, tlat, tlon, chunks)
+        del tlat, tlon
+        log(f'task {task}: chunks balanced by estimated source columns in {time.time() - t1:.1f} s')
+    mine = [(i, chunks[i]) for i in task_chunks(len(chunks), task, ntasks, kd, weights)]
+    todo = [(i, c) for i, c in mine if not done[i]]
+    log(f'task {task}/{ntasks}: {len(mine)} chunks, {len(todo)} to do'
+        + (f' (estimated {weights[[i for i, _ in mine]].sum() / 1e6:.2f} M of '
+           f'{weights.sum() / 1e6:.2f} M source columns)' if kd else ''))
+    if not todo:
+        w.close()
+        if kd:
+            ic.close()
+        return 0
+    if kd:
         what = 'IC opened'
-        if cfg['horiz'] == 'kdtree':
-            remap = build_remap(ic, cfg['topo'], task, log)
+    elif cfg['source'] == 'ic':
+        ic, remap = open_ic(cfg), None
+        what = 'IC opened'
     else:
+        ic = remap = None
         src = load_source(cfg['source'], cfg['atm'], cfg['sfc'], cfg['ab'], cfg['hour'],
                           cfg['snow_to_ice'], log, cfg['date'])
         what = 'source loaded'
@@ -507,10 +564,10 @@ def build_remap(ic, topo, task, log):
         tlon = np.asarray(t['lon_d'][:], np.float64)
     t1 = time.time()
     remap = unstructured.Remap(slat, slon, tlat, tlon)
-    del slat, slon, tlat, tlon
+    del slat, slon
     log(f'task {task}: KD-tree over {remap.nsrc} source columns: coordinates read in '
         f'{t1 - t0:.0f} s, trees built in {time.time() - t1:.0f} s, rss {rss_gb():.1f} GB')
-    return remap
+    return remap, tlat, tlon
 
 
 def same_columns(ic, c0, c1, lat, lon, tol=1.0e-4):
