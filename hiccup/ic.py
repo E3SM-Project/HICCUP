@@ -280,10 +280,17 @@ def create_output(out, cfg, run_id='', stripe=STRIPE_COUNT, log=print):
 # --------------------------------------------------------------------------------------------------
 # Tasks
 def slurm_task():
-    """(task, ntasks, run_id) from SLURM, or (0, 1, '') outside a job step."""
-    task = int(os.environ.get('SLURM_PROCID', 0))
-    ntasks = int(os.environ.get('SLURM_NTASKS', 1))
-    job, step = os.environ.get('SLURM_JOB_ID'), os.environ.get('SLURM_STEP_ID')
+    """(task, ntasks, run_id) from SLURM, or (0, 1, '') outside a job step.
+    Without a rank (a batch script run outside srun) it is one task, whatever
+    the allocation's SLURM_NTASKS; inside srun the step's own task count wins."""
+    env = os.environ
+    if 'SLURM_PROCID' not in env:
+        return 0, 1, ''
+    task = int(env['SLURM_PROCID'])
+    ntasks = int(env.get('SLURM_STEP_NUM_TASKS') or env.get('SLURM_NTASKS') or 1)
+    if not 0 <= task < ntasks:
+        raise ValueError(f'SLURM_PROCID {task} is outside the {ntasks} tasks of this step')
+    job, step = env.get('SLURM_JOB_ID'), env.get('SLURM_STEP_ID')
     return task, ntasks, (f'{job}.{step}' if job and step else '')
 
 
@@ -450,9 +457,16 @@ def remap_groups(ic, remap, topo, todo, pairs, buffer_gb, task, log, gap_mb=READ
         lat = np.asarray(topo['lat_d'][c0:c1], np.float64)
         lon = np.asarray(topo['lon_d'][c0:c1], np.float64)
         fps.append(remap.footprint(lat, lon, pairs))
-    groups = split_groups(fps, ICCache.column_bytes(ic), buffer_gb)
+    colb = ICCache.column_bytes(ic)
+    groups = split_groups(fps, colb, buffer_gb)
     log(f'task {task}: source columns of {len(todo)} chunks found in {time.time() - t0:.1f} s; '
         f'{len(groups)} read group(s)')
+    # a group is at least one chunk, so one chunk's sources can outgrow the buffer
+    big = max((fps[g[0]].size for g in groups if len(g) == 1), default=0)
+    if big * colb > READ_OVERFLOW * buffer_gb * 1e9:
+        log(f'task {task}: WARNING: one chunk draws on {big * colb / 1e9:.1f} GB of source '
+            f'columns, more than --read-buffer {buffer_gb:g} GB allows; it is read whole. '
+            'Use a smaller --chunk (or a larger --read-buffer, if memory allows)')
     for g in groups:
         union = fps[g[0]] if len(g) == 1 else np.unique(np.concatenate([fps[k] for k in g]))
         for k in g:

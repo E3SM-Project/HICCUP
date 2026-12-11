@@ -323,3 +323,42 @@ def test_waiting_task_rides_out_a_replaced_file(inputs, tmp_path, monkeypatch):
     monkeypatch.setattr(icmod, 'POLL', 0.01)
     stored = icmod.prepare(out, cfg, 1, 2, False, '', 10.0, quiet)
     assert len(calls) == 2 and stored['horiz'] == cfg['horiz']
+
+
+def test_slurm_task(monkeypatch):
+    from hiccup.ic import slurm_task
+    for k in ('SLURM_PROCID', 'SLURM_NTASKS', 'SLURM_STEP_NUM_TASKS', 'SLURM_JOB_ID',
+              'SLURM_STEP_ID'):
+        monkeypatch.delenv(k, raising=False)
+    # a batch script outside srun: the allocation's task count is not ours
+    monkeypatch.setenv('SLURM_NTASKS', '8')
+    monkeypatch.setenv('SLURM_JOB_ID', '42')
+    assert slurm_task() == (0, 1, '')
+    monkeypatch.setenv('SLURM_PROCID', '3')
+    monkeypatch.setenv('SLURM_STEP_NUM_TASKS', '4')
+    monkeypatch.setenv('SLURM_STEP_ID', '0')
+    assert slurm_task() == (3, 4, '42.0')
+    monkeypatch.setenv('SLURM_PROCID', '4')
+    with pytest.raises(ValueError, match='outside'):
+        slurm_task()
+
+
+def test_check_records_failure_for_zero_temperature(tmp_path):
+    """T = 0 fails the check (and is recorded), not a crash in qsat."""
+    from hiccup.ic import check_and_record
+    atm = os.path.join(TEST_DATA, 'HICCUP_TEST.ERA5.atm.low-res.nc')
+    sfc = os.path.join(TEST_DATA, 'HICCUP_TEST.ERA5.sfc.low-res.nc')
+    topo = os.path.join(TEST_DATA, 'USGS-topo_ne30-np4_smoothedx6t_20260403.nc')
+    out = str(tmp_path / 'ic.nc')
+    cfg = make_config(source='era5-pl', atm=atm, sfc=sfc, topo=topo, vert=VERT,
+                      date='2008-10-01', hour=0)
+    make_ic(out, cfg, task=0, ntasks=1, check=False, log=quiet)
+    with nc.Dataset(out) as o:
+        ncol, nlev = len(o.dimensions['ncol']), len(o.dimensions['lev'])
+    w = ColumnWriter(out)
+    w.write('T_mid', 0, np.zeros((10, nlev)))
+    w.close()
+    ok, lines = check_and_record(out, nsample=ncol, log=quiet)
+    assert not ok and any('nonpositive T_mid' in s for s in lines)
+    with nc.Dataset(out) as o:
+        assert nc.chartostring(o['check_status'][:]) == 'failed'

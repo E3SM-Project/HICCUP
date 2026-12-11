@@ -380,6 +380,7 @@ def test_small_read_buffer_same_answer(grids, tmp_path):
                    buffer_gb=1e-6) == 0
     nchunk = -(-len(np4_grid(12)[0]) // 700)
     assert sum(bool(re.search(r'chunks \d+-\d+: ', s)) for s in logs) == nchunk
+    assert any('WARNING: one chunk draws on' in s for s in logs)
     with nc.Dataset(a) as x, nc.Dataset(b) as y:
         for v in CORE + ('nc', 'tke', 'w_int', 'ps'):
             np.testing.assert_array_equal(x[v][:], y[v][:], err_msg=v)
