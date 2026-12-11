@@ -85,6 +85,11 @@ def is_packed(var):
                                        or 'add_offset' in var.ncattrs())
 
 
+def decoded_itemsize(var):
+    """Bytes per value once read: packed values unpack to float64 at most."""
+    return 8 if is_packed(var) else var.dtype.itemsize
+
+
 # --------------------------------------------------------------------------------------------------
 # Reader
 class ICColumns:
@@ -330,8 +335,8 @@ class ICCache:
         """Bytes one source column takes in the cache (an estimate for budgets)."""
         total = 0
         for name, var in ic.ds.variables.items():
-            if 'ncol' in var.dimensions and var.dtype.kind == 'f':
-                total += var.dtype.itemsize * int(np.prod([len(ic.ds.dimensions[x])
+            if 'ncol' in var.dimensions and (var.dtype.kind == 'f' or is_packed(var)):
+                total += decoded_itemsize(var) * int(np.prod([len(ic.ds.dimensions[x])
                                                            for x in var.dimensions
                                                            if x not in ('time', 'ncol')]))
         return total
@@ -341,9 +346,9 @@ class ICCache:
         rest = [x for x in dims if x != 'time']
         col = 'ncol_d' if 'ncol_d' in rest else 'ncol'          # --src-topo: ncol_d
         other = [len(var.group().dimensions[x]) for x in rest if x != col]
-        per_col = max(1, var.dtype.itemsize * int(np.prod(other)))
+        per_col = max(1, var.dtype.itemsize * int(np.prod(other)))       # in the file
         gap = max(1, gap_bytes // per_col)
-        piece = max(1, piece_bytes // per_col)
+        piece = max(1, piece_bytes // max(1, decoded_itemsize(var) * int(np.prod(other))))
         idx = self.idx
         cuts = np.where(np.diff(idx) > gap)[0] + 1
         out = None
