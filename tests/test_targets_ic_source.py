@@ -254,3 +254,31 @@ def test_pole_winds_turned_to_target_longitude():
     np.testing.assert_allclose(cols['u'], u, atol=1e-12)
     np.testing.assert_allclose(cols['v'], v, atol=1e-12)
     rotate_pole_winds(cols, None, lat, lon)
+
+
+def test_tke_is_a_tracer_and_packed_extras_are_carried(ics, tmp_path):
+    from hiccup.sources.ic import ICColumns
+    packed = str(tmp_path / 'packed.nc')
+    with nc.Dataset(ics['extra']) as a, nc.Dataset(packed, 'w', format='NETCDF4') as b:
+        for d in a.dimensions.values():
+            b.createDimension(d.name, None if d.isunlimited() else len(d))
+        b.setncatts({k: a.getncattr(k) for k in a.ncattrs()})
+        for name, v in a.variables.items():
+            if name == 'tke':
+                w = b.createVariable(name, 'i2', v.dimensions)
+                w.scale_factor, w.add_offset = 1.0e-3, 0.0
+            else:
+                w = b.createVariable(name, v.dtype, v.dimensions)
+            w.setncatts({k: v.getncattr(k) for k in v.ncattrs() if k != '_FillValue'})
+            w[:] = v[:]
+    ic = ICColumns(packed)
+    try:
+        kinds = {e[0]: (e[2], e[3]) for e in ic.extras}
+    finally:
+        ic.close()
+    assert kinds['tke'] == ('tracer', 'f4')
+    out = str(tmp_path / 'out.nc')
+    assert make_ic(out, ic_config(ics, packed), task=0, ntasks=1, log=quiet) == 0
+    with nc.Dataset(out) as o:
+        assert o['tke'].dtype == np.float32
+        np.testing.assert_allclose(o['tke'][:], 0.5, rtol=1e-6)

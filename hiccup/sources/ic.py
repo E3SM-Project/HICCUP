@@ -71,8 +71,18 @@ def _lev_dims(var):
     return levdim, d[0] != 'ncol'
 
 
-def is_tracer(units):
-    return (units or '').strip() in TRACER_UNITS
+# advected in EAMxx and never negative, but not in tracer units
+TRACER_NAMES = {'tke'}
+
+
+def is_tracer(units, name=''):
+    return (units or '').strip() in TRACER_UNITS or name in TRACER_NAMES
+
+
+def is_packed(var):
+    """An integer variable that netCDF4 unpacks to floating point."""
+    return var.dtype.kind in 'iu' and ('scale_factor' in var.ncattrs()
+                                       or 'add_offset' in var.ncattrs())
 
 
 # --------------------------------------------------------------------------------------------------
@@ -123,13 +133,14 @@ class ICColumns:
             if name in core or name in DERIVED or 'ncol' not in var.dimensions:
                 continue
             ld = _lev_dims(var)
-            if ld is None or not carry_extras or var.dtype.kind != 'f':
+            if ld is None or not carry_extras or not (var.dtype.kind == 'f' or is_packed(var)):
                 if ld is not None or len(var.dimensions) > 2:
                     self.skipped.append(name)
                 continue
             units = getattr(var, 'units', '')
-            self.extras.append((name, ld[0], 'tracer' if is_tracer(units) else 'state',
-                                var.dtype.str[1:], units, getattr(var, 'long_name', name)))
+            dtype = var.dtype.str[1:] if var.dtype.kind == 'f' else 'f4'   # packed: unpacked
+            self.extras.append((name, ld[0], 'tracer' if is_tracer(units, name) else 'state',
+                                dtype, units, getattr(var, 'long_name', name)))
 
     def close(self):
         self.ds.close()

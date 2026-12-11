@@ -39,8 +39,10 @@ def load_vert(path):
     with nc.Dataset(path) as v:
         vert = {k: np.asarray(v[k][:], np.float64) for k in ['hyam', 'hybm', 'hyai', 'hybi']}
         vert['P0'] = float(v['P0'][...]) if 'P0' in v.variables else P0_DEFAULT
-        for k in ('lev', 'ilev'):
-            vert[k] = np.asarray(v[k][:], np.float64)
+        vert['lev'] = (np.asarray(v['lev'][:], np.float64) if 'lev' in v.variables
+                       else 1000.0 * (vert['hyam'] + vert['hybm']))
+        vert['ilev'] = (np.asarray(v['ilev'][:], np.float64) if 'ilev' in v.variables
+                        else 1000.0 * (vert['hyai'] + vert['hybi']))
         vert['names'] = {k: (v[k].long_name if 'long_name' in v[k].ncattrs() else k)
                          for k in ['hyam', 'hybm', 'hyai', 'hybi']}
     return vert
