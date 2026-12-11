@@ -315,8 +315,11 @@ def prepare(out, cfg, task, ntasks, force, run_id, wait, log, stripe=STRIPE_COUN
                 f'in {time.time() - t0:.1f} s')
     t0 = time.time()
     while True:
-        if os.path.exists(out):
+        try:
             stored, rid = read_config(out)
+        except FileNotFoundError:    # not there yet, or task 0 is replacing it (--force)
+            stored = None
+        if stored is not None:
             if not (force and rid != run_id):
                 diff = different_keys(cfg, stored)
                 if diff:
@@ -520,9 +523,9 @@ def run_chunks(out, cfg, task, ntasks, log, buffer_gb=READ_BUFFER_GB, gap_mb=REA
     try:
         for i, (c0, c1), reader in items:
             t1 = time.time()
-            lat = np.asarray(topo['lat_d'][c0:c1], np.float64)
-            lon = np.asarray(topo['lon_d'][c0:c1], np.float64)
-            phis = np.asarray(topo['PHIS_d'][c0:c1], np.float64)
+            # missing (masked) values become NaN, so the finite test below catches them
+            lat, lon, phis = (np.ma.filled(np.ma.asarray(topo[k][c0:c1], np.float64), np.nan)
+                              for k in ('lat_d', 'lon_d', 'PHIS_d'))
             if not (np.isfinite(lat).all() and np.isfinite(lon).all() and np.isfinite(phis).all()):
                 raise ValueError(f'non-finite topography/coordinates in columns {c0}:{c1}')
             if ic is None:

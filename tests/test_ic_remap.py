@@ -358,6 +358,14 @@ def test_cache_packed_and_valid_range(grids, tmp_path):
         with pytest.raises(ValueError, match='tke'):
             ICCache(ic, np.arange(15, 25))
         ICCache(ic, np.array([0, 40]), gap_bytes=1 << 30)    # reads through column 20: fine
+        # budgets count the packed qv at its unpacked size
+        plain = ICColumns(grids['ic'])
+        try:
+            nlev = len(ic.ds.dimensions['lev'])
+            want = ICCache.column_bytes(plain) + (8 - plain.ds['qv'].dtype.itemsize) * nlev
+            assert ICCache.column_bytes(ic) == want
+        finally:
+            plain.close()
     finally:
         ic.close()
 

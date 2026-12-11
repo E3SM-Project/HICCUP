@@ -284,3 +284,42 @@ def test_check_fails_without_finite_z500_reference(tmp_path):
             w[:] = np.full(v.shape, np.nan) if name == 'z' else v[:]
     ok, lines = run_check(out, nsample=200, ref_pl=ref)
     assert not ok and any('no finite reference' in s for s in lines)
+
+
+def test_masked_topography_refused(inputs, tmp_path):
+    """A missing PHIS_d value is refused, not taken as its fill value."""
+    topo = str(tmp_path / 'topo_masked.nc')
+    shutil.copy(inputs['topo'], topo)
+    with nc.Dataset(topo, 'a') as t:
+        t['PHIS_d'][5] = np.ma.masked
+    with pytest.raises(ValueError, match='non-finite topography'):
+        make_ic(str(tmp_path / 'ic.nc'), config(inputs, topo=topo), task=0, ntasks=1, log=quiet)
+
+
+def test_vertical_file_without_lev():
+    """lev and ilev follow from the coefficients when the file lacks them."""
+    from hiccup.pipeline import load_vert
+    vert = load_vert(os.path.join(ROOT, 'files_vert', 'vert_coord_E3SM_L72.nc'))
+    np.testing.assert_allclose(vert['lev'], 1000.0 * (vert['hyam'] + vert['hybm']))
+    assert vert['ilev'].size == vert['lev'].size + 1
+
+
+def test_waiting_task_rides_out_a_replaced_file(inputs, tmp_path, monkeypatch):
+    """A task polling for the output keeps waiting if the file vanishes
+    between polls (task 0 replacing it under --force)."""
+    from hiccup import ic as icmod
+    out = str(tmp_path / 'ic.nc')
+    cfg = config(inputs)
+    make_ic(out, cfg, task=0, ntasks=1, check=False, log=quiet)
+    real, calls = icmod.read_config, []
+
+    def flaky(path):
+        calls.append(path)
+        if len(calls) == 1:
+            raise FileNotFoundError(path)
+        return real(path)
+
+    monkeypatch.setattr(icmod, 'read_config', flaky)
+    monkeypatch.setattr(icmod, 'POLL', 0.01)
+    stored = icmod.prepare(out, cfg, 1, 2, False, '', 10.0, quiet)
+    assert len(calls) == 2 and stored['horiz'] == cfg['horiz']

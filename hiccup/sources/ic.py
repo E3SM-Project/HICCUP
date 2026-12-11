@@ -71,8 +71,23 @@ def _lev_dims(var):
     return levdim, d[0] != 'ncol'
 
 
-def is_tracer(units):
-    return (units or '').strip() in TRACER_UNITS
+# advected in EAMxx and never negative, but not in tracer units
+TRACER_NAMES = {'tke'}
+
+
+def is_tracer(units, name=''):
+    return (units or '').strip() in TRACER_UNITS or name in TRACER_NAMES
+
+
+def is_packed(var):
+    """An integer variable that netCDF4 unpacks to floating point."""
+    return var.dtype.kind in 'iu' and ('scale_factor' in var.ncattrs()
+                                       or 'add_offset' in var.ncattrs())
+
+
+def decoded_itemsize(var):
+    """Bytes per value once read: packed values unpack to float64 at most."""
+    return 8 if is_packed(var) else var.dtype.itemsize
 
 
 # --------------------------------------------------------------------------------------------------
@@ -123,13 +138,14 @@ class ICColumns:
             if name in core or name in DERIVED or 'ncol' not in var.dimensions:
                 continue
             ld = _lev_dims(var)
-            if ld is None or not carry_extras or var.dtype.kind != 'f':
+            if ld is None or not carry_extras or not (var.dtype.kind == 'f' or is_packed(var)):
                 if ld is not None or len(var.dimensions) > 2:
                     self.skipped.append(name)
                 continue
             units = getattr(var, 'units', '')
-            self.extras.append((name, ld[0], 'tracer' if is_tracer(units) else 'state',
-                                var.dtype.str[1:], units, getattr(var, 'long_name', name)))
+            dtype = var.dtype.str[1:] if var.dtype.kind == 'f' else 'f4'   # packed: unpacked
+            self.extras.append((name, ld[0], 'tracer' if is_tracer(units, name) else 'state',
+                                dtype, units, getattr(var, 'long_name', name)))
 
     def close(self):
         self.ds.close()
@@ -319,8 +335,8 @@ class ICCache:
         """Bytes one source column takes in the cache (an estimate for budgets)."""
         total = 0
         for name, var in ic.ds.variables.items():
-            if 'ncol' in var.dimensions and var.dtype.kind == 'f':
-                total += var.dtype.itemsize * int(np.prod([len(ic.ds.dimensions[x])
+            if 'ncol' in var.dimensions and (var.dtype.kind == 'f' or is_packed(var)):
+                total += decoded_itemsize(var) * int(np.prod([len(ic.ds.dimensions[x])
                                                            for x in var.dimensions
                                                            if x not in ('time', 'ncol')]))
         return total
@@ -330,9 +346,9 @@ class ICCache:
         rest = [x for x in dims if x != 'time']
         col = 'ncol_d' if 'ncol_d' in rest else 'ncol'          # --src-topo: ncol_d
         other = [len(var.group().dimensions[x]) for x in rest if x != col]
-        per_col = max(1, var.dtype.itemsize * int(np.prod(other)))
+        per_col = max(1, var.dtype.itemsize * int(np.prod(other)))       # in the file
         gap = max(1, gap_bytes // per_col)
-        piece = max(1, piece_bytes // per_col)
+        piece = max(1, piece_bytes // max(1, decoded_itemsize(var) * int(np.prod(other))))
         idx = self.idx
         cuts = np.where(np.diff(idx) > gap)[0] + 1
         out = None
