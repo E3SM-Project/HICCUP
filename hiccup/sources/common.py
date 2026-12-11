@@ -32,6 +32,17 @@ def check_grid(lat, lon):
     return lat_n, lon_n
 
 
+def same_grid(ds, lat, lon, path):
+    """The latitude, longitude of dataset ds must be the grid lat, lon
+    (check_grid's), in the same order, so its fields line up point by point."""
+    slat, slon = check_grid(ds['latitude'][:].data, ds['longitude'][:].data)
+    if slat.shape != lat.shape or slon.shape != lon.shape \
+            or np.abs(slat - lat).max() > 1e-4 or np.abs(slon - lon).max() > 1e-4:
+        raise ValueError(f'{path} is not on the grid of the 3D file '
+                         f'({slat.size}x{slon.size} from {slat[0]:g}, {slon[0]:g} vs '
+                         f'{lat.size}x{lon.size} from {lat[0]:g}, {lon[0]:g})')
+
+
 def level_last(a):
     """[nlev, nlat, nlon] -> contiguous float32 [nlat, nlon, nlev]"""
     return np.ascontiguousarray(np.moveaxis(np.asarray(a, dtype=np.float32), 0, -1))

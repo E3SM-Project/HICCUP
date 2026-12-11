@@ -287,9 +287,21 @@ def slurm_task():
     return task, ntasks, (f'{job}.{step}' if job and step else '')
 
 
+def check_not_input(out, cfg):
+    """Refuse an output path that is one of the inputs, which --force (or
+    the .partial file) would otherwise delete."""
+    keys = ('atm', 'sfc', 'ab', 'topo', 'vert', 'src_topo', 'ref')
+    real = (os.path.realpath(out), os.path.realpath(out + '.partial'))
+    for k in keys:
+        f = cfg.get(k)
+        if f and f != 'same' and os.path.realpath(f) in real:
+            raise ValueError(f'the output {out} is also the --{k.replace("_", "-")} input')
+
+
 def prepare(out, cfg, task, ntasks, force, run_id, wait, log, stripe=STRIPE_COUNT):
     """Make sure out exists with this configuration: task 0 creates it, the
     others wait for it. Returns the stored configuration."""
+    check_not_input(out, cfg)
     if force and ntasks > 1 and not run_id:
         raise ValueError('--force with several tasks needs a SLURM job step (to tell a new '
                          'file from the old one); delete the file instead, or run one task')
@@ -523,8 +535,9 @@ def run_chunks(out, cfg, task, ntasks, log, buffer_gb=READ_BUFFER_GB, gap_mb=REA
                                                        reader=reader)
                 reader = None
             else:
-                same_columns(ic, c0, c1, lat, lon)
+                basis = same_columns(ic, c0, c1, lat, lon)
                 cols = ic.read(c0, c1)
+                rotate_pole_winds(cols, basis, lat, lon)
                 out_g, diag, ps_src = process_ic_columns(ic, cols, vert, phis, cfg['wind_tf_depth'])
                 del cols
             for name, arr in out_g.items():
@@ -579,11 +592,16 @@ def same_columns(ic, c0, c1, lat, lon, tol=1.0e-4):
     """With --horiz none the source columns must be the target columns: compare
     the IC's own coordinates, where it has them, and those of --src-topo, if
     given, with lat_d, lon_d. tol [deg] allows for coordinates stored in
-    float32."""
+    float32. Longitudes at the poles may differ. Returns the source's own
+    lat, lon (the IC's, else those of --src-topo, else None), whose
+    longitudes define the east/north basis of its winds."""
+    basis = None
     for what, (slat, slon) in (('the IC', ic.lat_lon(c0, c1)),
                                ('--src-topo', ic.topo_lat_lon(c0, c1))):
         if slat is None:
             continue
+        if basis is None:
+            basis = (slat, slon)
         dlon = np.abs((slon - lon + 180.0) % 360.0 - 180.0)
         bad = (np.abs(slat - lat) > tol) | ((dlon > tol) & (np.abs(lat) < 90.0 - tol))
         if bad.any():
@@ -591,6 +609,30 @@ def same_columns(ic, c0, c1, lat, lon, tol=1.0e-4):
             raise ValueError(f'--horiz none: column {c0 + k} of {what} is at ({slat[k]:.6f}, '
                              f'{slon[k]:.6f}), the target at ({lat[k]:.6f}, {lon[k]:.6f}); '
                              f'{what} is not on the --topo grid')
+    return basis
+
+
+def rotate_pole_winds(cols, basis, lat, lon, tol=1.0e-4):
+    """With --horiz none, a column on a pole can carry a different longitude
+    in the source than in --topo, and its (u, v) are east/north for the
+    source's longitude. Takes those winds to the target's basis, as 3D
+    vectors; every other column is left untouched."""
+    if basis is None:
+        return
+    slat, slon = basis
+    dlon = np.abs((slon - lon + 180.0) % 360.0 - 180.0)
+    k = np.flatnonzero(dlon > tol)
+    if k.size == 0:
+        return
+    u = np.ascontiguousarray(cols['u'][k], np.float64)
+    v = np.ascontiguousarray(cols['v'][k], np.float64)
+    ptr = np.arange(k.size + 1, dtype=np.int64)
+    col = np.arange(k.size, dtype=np.int64)
+    uo, vo = np.empty_like(u), np.empty_like(v)
+    unstructured.apply_wind(u, v, np.ascontiguousarray(slat[k]), np.ascontiguousarray(slon[k]),
+                            ptr, col, np.ones(k.size), np.ascontiguousarray(lat[k]),
+                            np.ascontiguousarray(lon[k]), uo, vo)
+    cols['u'][k], cols['v'][k] = uo, vo
 
 
 def wait_for_chunks(out, wait, log):
@@ -624,7 +666,9 @@ def make_ic(out, cfg, task=None, ntasks=None, force=False, wait=1800.0, check=Tr
     s_task, s_ntasks, run_id = slurm_task()
     task = s_task if task is None else task
     ntasks = s_ntasks if ntasks is None else ntasks
+    ref = cfg.get('ref')
     cfg = prepare(out, cfg, task, ntasks, force, run_id, wait, log, stripe)
+    ref = ref or cfg.get('ref')      # a reference given now wins over the stored one
     run_chunks(out, cfg, task, ntasks, log, buffer_gb, gap_mb)
     if task != 0:
         return 0
@@ -635,7 +679,7 @@ def make_ic(out, cfg, task=None, ntasks=None, force=False, wait=1800.0, check=Tr
         return 2
     if not check:
         return 0
-    ok, _ = check_and_record(out, nsample, cfg.get('ref'), log)
+    ok, _ = check_and_record(out, nsample, ref, log)
     return 0 if ok else 1
 
 

@@ -130,9 +130,17 @@ def run_check(out, nsample=20000, ref_pl=None):
     else:
         with np.errstate(divide='ignore', invalid='ignore'):   # bad columns fail above
             dz = z500_error(d, pi, ref_pl, cfg['hour'], cfg['date'])
-        valid = (pi[:, -1] > 7.0e4) & np.isfinite(dz)
+        eligible = pi[:, -1] > 7.0e4
+        valid = eligible & np.isfinite(dz)
+        nbad = int((eligible & ~valid).sum())
+        if nbad:
+            # MERRA-2 H is masked below ground, which reaches into the stencil
+            # of a few columns next to the highest terrain; say how many
+            lines.append(f'  z500: {nbad} columns with ps > 700 hPa have no finite reference')
         if not valid.any():
-            lines.append('  z500: skipped (no sampled columns with ps > 700 hPa)')
+            lines.append('  z500: skipped (no sampled columns with ps > 700 hPa)' if not nbad
+                         else '  z500: no finite reference value at any eligible column')
+            ok &= nbad == 0
         else:
             lines.append(f'  z500 (recomputed - analysed): mean {dz[valid].mean():.2f} m, '
                          f'std {dz[valid].std():.2f} m, max |.| {np.abs(dz[valid]).max():.1f} m '
