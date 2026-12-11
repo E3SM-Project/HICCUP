@@ -2,88 +2,51 @@
 
 ## Project Overview
 
-**HICCUP** (Hindcast Initial Condition Creation Utility/Processor) creates E3SM atmospheric initial condition files from observational/reanalysis data (ERA5, CAMS, NOAA). Key capabilities: horizontal/vertical regridding, surface T/P adjustment for new topography, SST/sea-ice processing, support for EAM and EAMxx target models.
+**HICCUP 2.0** (Hindcast Initial Condition Creation Utility/Processor) makes E3SM atmosphere initial conditions (EAMxx or EAM) from reanalysis (ERA5, IFS, MERRA-2) or an existing IC in one pass over blocks of columns: horizontal interpolation from the regular lat-lon source grid (or, for an IC on another np4 grid, a KD-tree local linear fit or Gaussian average), the standardized surface adjustment (`surface-adjust v1`), vertical remap, state adjustment, and a direct write into one CDF5 file. It is built on Ben Hillman's eamxx-reanalysis-ic. HICCUP 1.x lives at tag `v1.1.0` and branch `maint/v1`.
 
 ## Directory Structure
 
 ```
-hiccup/                    # Main Python package
-  hiccup.py                # Public API: create_hiccup_data() factory
-  hiccup_data_class.py     # Core base class (~3800 lines)
-  hiccup_data_class_common.py        # Shared imports (__all__)
-  hiccup_data_class_grid_methods.py  # Grid creation/manipulation
-  hiccup_data_class_sstice_methods.py
-  hiccup_data_class_memory_methods.py
-  hiccup_data_class_timer_methods.py
-  hiccup_data_subclass_ERA5.py       # ERA5 source handler
-  hiccup_data_subclass_CAMS.py
-  hiccup_data_subclass_NOAA.py
-  hiccup_data_subclass_EAM.py
-  hiccup_state_adjustment.py         # Surface P/T adjustment algorithms
-  hiccup_utilities.py                # tcolor, run_cmd, version checks
-  hiccup_constants.py                # Physical constants
-test_scripts/              # Unit and integration tests
-  unit_test_all.py         # Main test runner
-  unit_test_data_class.py
-  unit_test_state_adjustment.py
-  unit_test_memory_methods.py
-  end2end_test.*.py
-template_hiccup_scripts/   # Example user scripts
-test_data/                 # Low-res test input files
-files_vert/                # Vertical coordinate files
+hiccup/
+  cli.py          # `hiccup ic`, `hiccup sstice`, `hiccup get`, `hiccup check` (hiccup.cli:main)
+  ic.py           # driver: create output, fill chunks, restart flags, check
+  pipeline.py     # one chunk: load source, horizontal + column kernels, no I/O
+  sources/        # readers returning a Source (ecmwf.py, merra2.py, common.py, source.py);
+                  #   ic.py reads an existing IC chunk by chunk, or the columns a block needs
+  horiz.py        # stencils, scalar/tracer/wind interpolation from lat-lon grids (numba)
+  unstructured.py # IC to IC: KD-tree weights (scipy) and apply kernels (numba)
+  surface.py      # surface-adjust v1: numba helpers + adjust_columns public API
+  column.py       # column_kernel: surface adjust, vertical remap, state adjustment
+  targets.py      # output names/units/layout per target model (EAMxx, EAM)
+  writer.py       # lock-free CDF5 column writer, chunk_done flags
+  check.py        # sampled validation
+  constants.py    # EAMxx constants and Murphy-Koop saturation (drift test: tests/test_constants.py)
+  sstice.py       # SST and sea ice for docn (pure numpy)
+  get.py          # downloads: ERA5 model levels from CDS, NOAA OISST
+scripts/          # download and GRIB conversion scripts, sbatch wrapper
+docs/method.md    # one-page method description; keep it in step with surface.py and column.py
+CHANGELOG.md      # release notes
+tests/            # pytest: kernels, surface regression, end to end
+files_vert/       # vertical coordinate files
+test_data/        # low-res ERA5 pressure-level data, ne30 topography, NOAA SST/ice
 ```
 
-## Installation
+## Install and test
 
 ```bash
-conda create --name hiccup_env -c conda-forge xarray dask pandas numpy scipy \
-  netcdf4 hdf5 cdsapi tempest-remap "nco>=5.3.1"
-source activate hiccup_env
-pip install ./
+pip install -e './[test]'
+python -m pytest -q
 ```
-
-**System dependencies:** NCO (>=5.3.1), TempestRemap
-
-## Running Tests
-
-Tests must be run from the `test_scripts/` directory:
-
-```bash
-cd test_scripts
-python unit_test_all.py           # all tests
-python unit_test_data_class.py    # specific module
-```
-
-New test modules must be added to both `unit_test_all.py` (import + `suite_list.append`).
 
 ## Coding Conventions
 
-- **Indentation:** 2 spaces
-- **Naming:** snake_case for functions/methods/variables; classes use lowercase with underscores (e.g., `hiccup_data`, `ERA5`)
-- **Constants:** ALL_CAPS (e.g., `Rdair`, `gravit`)
-- **Section separators:** `# ----------...----------` (78 dashes)
-- **Imports:** wildcard `from hiccup.hiccup_data_class_common import *` used internally; all shared imports go through `hiccup_data_class_common.py`
-- **Docstrings:** short, one-line descriptions in triple quotes
-- **Error handling:** `ValueError`, `KeyError`, `OSError` with descriptive messages using `tcolor`
-- **Tests:** use `unittest`, mock `psutil.Process` for memory tests, call `print_timer` at end of each test method
+- **Indentation:** 4 spaces
+- **Naming:** snake_case functions and variables; constants ALL_CAPS
+- **Section separators:** a dashed comment line on its own, ending at column 100 for major sections (`# ` + 98 dashes) or column 80 for minor ones (`# ` + 78 dashes), with the description on the next line. Never put text inside the separator line.
+- **Kernels:** numba `@njit(cache=True)`, parallel over columns with `prange`. Keep arithmetic order when refactoring; outputs are checked bit for bit against Ben's code.
+- **Surface adjustment:** any change to its numbers must bump `SURFACE_ADJUST_METHOD` in `hiccup/surface.py` and the stored answers in `tests/test_surface.py`.
+- **Restart state** lives in the output file (`chunk_done`); do not add side files.
 
-## Architecture
+## Repositories
 
-- **Factory pattern:** `create_hiccup_data(src_data_name=...)` returns appropriate subclass
-- **Mixin pattern:** large method groups split into separate files (grid, sstice, memory, timer methods) and composed into main class
-- **Subclass selection:** `classmethod is_name_for()` on each subclass
-- **Variable mapping:** dictionaries `atm_var_name_dict`, `sfc_var_name_dict` per data source
-- **Environment:** `HDF5_USE_FILE_LOCKING="FALSE"` set in `hiccup.py`
-
-## Key Dependencies
-
-| Package | Purpose |
-|---------|---------|
-| xarray | Primary data manipulation |
-| numpy | Numerical operations |
-| pandas | Time coordinates |
-| scipy | Pole-filling |
-| psutil | Memory monitoring |
-| NCO | Shell-based NetCDF operations |
-| TempestRemap | Unstructured grid regridding |
-| cdsapi | ERA5 downloads (requires `~/.cdsapirc`) |
+Work happens on the fork whannah1/HICCUP. Upstream E3SM-Project/HICCUP tags and branches are made by hand by Walter.

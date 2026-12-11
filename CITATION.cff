@@ -7,16 +7,19 @@ authors:
     given-names: Walter
     orcid: "https://orcid.org/0000-0002-4811-1928"
     affiliation: "Lawrence Livermore National Laboratory"
+  - family-names: Hillman
+    given-names: Benjamin
 repository-code: "https://github.com/E3SM-Project/HICCUP"
 url: "https://github.com/E3SM-Project/HICCUP"
 abstract: >
-  HICCUP is a tool for creating E3SM initial condition files from
-  reanalysis data, with a focus on modularity and portability. It
-  supports ERA5 and NOAA SST/sea-ice input data and handles horizontal
-  and vertical regridding to E3SM's native spectral element grids.
-  HICCUP also include various adjustment methods, such as a surface
-  pressure adjustment designed to reduce spurious gravity waves
-  eminating from the model's smoothed topography.
+  HICCUP makes E3SM atmosphere initial conditions, for EAMxx or EAM,
+  from reanalysis on model or pressure levels (ERA5, IFS, MERRA-2) or
+  from an existing initial condition on another grid, along with the
+  SST and sea-ice file for the data ocean. Version 2 processes blocks
+  of columns in one pass with no map or temporary files, scales to
+  regionally refined grids with hundreds of millions of columns, and
+  applies a standardized surface adjustment that keeps surface pressure
+  and temperature hydrostatically consistent on the model topography.
 keywords:
   - atmospheric-science
   - climate-model
@@ -31,6 +34,8 @@ keywords:
   - reanalysis
   - ERA5
   - NOAA-SST
+  - IFS
+  - MERRA-2
 license: BSD-3-Clause
-version: "1.0.0"
-date-released: "2026-03-16"
+version: "2.0.0"
+date-released: "2026-12-11"

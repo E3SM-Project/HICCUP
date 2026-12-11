@@ -1,317 +1,155 @@
-## HINDCAST INITIAL CONDITION CREATION UTILITY/PROCESSOR (HICCUP)
+# HICCUP 2.0
 
-This is a tool for creating [E3SM](https://e3sm.org/) initial condition files from reanalysis with 
-a focus on modularity and portability.
+HICCUP (Hindcast Initial Condition Creation Utility/Processor) makes E3SM atmosphere initial conditions, for EAMxx or EAM, from reanalysis or from an existing IC, plus the SST and sea-ice file for the data ocean.
 
-The tool is used by selecting one of the template scripts, such as:
+HICCUP 1.x built each IC as a chain of whole-file steps: a precomputed map file, then one temporary file per variable, rewritten at every stage. On the CONUS RRM grids that took most of a day on one node, wrote several times the size of the final file to disk, and could not restart. Version 2.0 is a rewrite around Ben Hillman's [eamxx-reanalysis-ic](https://github.com/brhillman/eamxx-reanalysis-ic). It reads the source once, then interpolates, adjusts and writes each block of columns in one pass, so there are no map files, no NCO or TempestRemap, and no temporary files. Ben's numerical kernels are used as they stand, and his comparison of the method with HICCUP 1.x is in his repository's `docs/`.
 
-  `template_hiccup_scripts/create_EAM_IC_from_ERA5-NOAA.py`
+HICCUP 1.x stays available at the `v1.1.0` tag and on the `maint/v1` branch, which is also where nudging data, CAMS chemistry and perturbed ensembles live.
 
-Make a copy of this in the `user_scripts` directory, which will be ignored by git. This template
-script copy then needs to be edited to update paths and configure the list of tasks to fit the
-user's needs. The new user script can then be executed after loading a suitable conda environment
-(see Setup Notes).
+[docs/method.md](docs/method.md) describes on one page what an IC file from HICCUP 2.0 contains and why. [CHANGELOG.md](CHANGELOG.md) lists what changed from 1.x.
 
---------------------------------------------------------------------------------
+## Install
 
-### TABLE OF CONTENTS
-  - [Setup Notes](#setup-notes)
-  - [Obtaining Input data](#obtaining-input-data)
-  - [Vertical Grid Files](#vertical-grid-files)
-  - [SST and Sea Ice Initial Conditions](#sst-and-sea-ice-initial-conditions)
-  - [Land Model Initial Conditions](#land-model-initial-conditions)
-  - [Generating HICCUP Initial Conditions](#generating-hiccup-initial-conditions)
-  - [Running a Hindcast](#running-a-hindcast)
-  - [Plotting Initial Condition Data](#plotting-initial-condition-data)
-  - [Utility Scripts](#utility-scripts)
-  - [Hindcast Analysis and Verification](#hindcast-analysis-and-validation)
-  - [Testing](#testing)
-  - [Development Plans](#development-plans)
-
---------------------------------------------------------------------------------
-
-### Setup Notes
-
-Dependencies:
-  * [NCO](http://nco.sourceforge.net/)
-  * [TempestRemap](https://github.com/ClimateGlobalChange/tempestremap)
-  * Python modules:
-    * [xarray](http://xarray.pydata.org/en/stable/) - *primary data manipulation tool*
-    * [numpy](https://numpy.org/) - *numerical operators*
-    * [dask](https://www.dask.org/) - *necessary for large grids*
-    * [pandas](https://pandas.pydata.org/) - *helpful for handling time coordinate*
-    * [netcdf4](https://unidata.github.io/netcdf4-python/) - *needed for writing netcdf4 files with xarray*
-    * [hdf5](https://www.h5py.org/) - *needed for netcdf4 format - important for fine grids like ne1024*
-    * [scipy](https://www.scipy.org/) - *needed to fill missing SST data around poles*
-    * [cdsapi](https://pypi.org/project/cdsapi/) - *for obtaining ECMWF data*
-
-It is convenient to create a conda env that includes all these dependencies:
-  ```
-  conda env create -f environment.yml
-  ```
-
-The plotting scripts in `utilities/` (e.g. `plot.sanity_check.py`) additionally require [matplotlib](https://matplotlib.org/) and [cartopy](https://scitools.org.uk/cartopy/) to create map plots. If you want to make plots, use `conda install -n hiccup_env matplotlib cartopy` to add these libraries to conda env created above.
-
-After creating the environment it can be activated via:
-
-  `conda activate hiccup_env`
-
-Finally, install HICCUP into your python environment by running:
-```
-pip install -e ./
-```
-which will allow you to import `hiccup` from any directory.
-
-#### Using the E3SM Unified Env
-
-Alternatively, you can use the E3SM unified environment
-
-On Perlmutter:
-
-`source /global/common/software/e3sm/anaconda_envs/load_latest_e3sm_unified_pm-cpu.sh`
-
-On Chrysalis:
-
-`source /lcrc/soft/climate/e3sm-unified/load_latest_e3sm_unified_chrysalis.sh`
-
-Don't forget to install HICCUP into your environment via:
-```
-pip install -e ./
+```bash
+pip install git+https://github.com/E3SM-Project/HICCUP@v2.0.0   # numpy, numba, netCDF4, scipy
+pip install ./                                                  # or from a clone
 ```
 
-TempestRemap and NCO may already be locally available if you are working on a machine at a HPC center. They can also be installed manually, but we recommend including them in the hiccup conda environment to avoid conflicts.
+On Perlmutter, E3SM-Unified already has all four dependencies, so `pip install --user ./` on top of it is enough.
 
-The default paths for things like grid files, mapping files, and output data are set to local directories. However, when working on a machine at a HPC center, like NERSC or OLCF, it is useful to avoid filling up one's home directory with this data, especially for high resolution output data. We recommend creating a folder on scratch space and using this to set file path variables when calling create_hiccup_data().
+## Make an IC
 
---------------------------------------------------------------------------------
+One command makes one IC file. Run it on a laptop for ne30, or under `srun` with one task per node for a large RRM grid. Rerunning the same command resumes.
 
-### Obtaining Input Data
+```bash
+# small grid, one process
+hiccup ic --source era5-ml --src-dir $SRC --date 2011-05-19 --hour 18 \
+          --topo topo.nc --vert files_vert/L128_for_E3SMv4_c20260820.nc --out IC.nc
 
-Currently, ERA5 + NOAA SST/ice is the preferred input data option.
-To obtain new ERA5 data, be sure "cdsapi" is in your conda environment
-and you've set up your CDS API key in `~/.cdsapirc`.
-
-You can then use the `get_hindcast_data.ERA5.py` tool to obtain a single pair of 
-ERA5 pressure level and surface data files with
-
-  `python get_hindcast_data.ERA5.py --start-date=<yyyymmdd> --output-root=<path>`
-
-Alternatively, you can obtain ERA5 files over a range of dates with a specified
-hourly frequency with
-
-  `python get_hindcast_data.ERA5.py --start-date=<yyyymmdd> --final-date=<yyyymmdd> --start-hour=<hh> --final-hour=<hh> --data-freq=3h --output-root=<path>`
-
-Note that while the `--output-root` argument is optional, it is recommended to 
-make sure this points to a location on a scratch disk with sufficient space 
-for large data files.
-
-Similarly, 0.25 degree NOAA OI daily SST and sea ice data can be obtained in
-yearly files by using the `get_hindcast_data.NOAA_SSTICE.py` tool with command
-line arguments to specify a year, or range of years as follows:
-
-  `python get_hindcast_data.NOAA_SSTICE.py --start-year=<yyyy> --final-year=<yyyy> --output-root=<path>`
-
-For a single year, omit the `--final-year` argument.
-
---------------------------------------------------------------------------------
-
-### Vertical Grid Files
-
-The current E3SM vertical grid was created through an iterative process 
-involving numerous, undocumented, subjective decisions mainly by Phil Rasch 
-and Po-Lun Ma who did not document the process, so there is no recipe to 
-recreate the grid from scratch. 
-
-A vertical grid file for the L80 grid used by E3SMv3 atmosphere is included in the HICCUP repository:
-  
-  `files_vert/L80_for_E3SMv3.nc`
-
-Other atmosphere vertical grids are included for other configurations, or are experimental. Use at own risk!
-
-#### Creating New Vertical Grid files
-
-Vertical grid files can be procedurally constructed, but HICCUP does not contain examples of this. Future updates may bring in template scripts for generating new vertical grids or modifying old ones. If any users are interested in this they can reach out to Walter Hannah for examples.
-
-Vertical coordinate information can be extracted from a pre-existing data file to be used for new HICCUP initial conditions as follows:
-
-  1. Dump the vertical grid data into a text file using ncdump:
-     
-     `ncdump -v P0,hyam,hybm,hyai,hybi,lev,ilev <history_file> > vert_coord.txt`
-
-  2. manually edit the file to remove extra header info,
-     but keep the general CDL format created by ncdump
-
-  3. Generate a new netcdf file from the edited text file using ncgen:
-     
-     `ncgen vert_coord.txt -o vert_coord.nc`
-
---------------------------------------------------------------------------------
-
-### SST and Sea Ice Initial Conditions
-
-HICCUP can generate a file with SST and sea ice data that matches the format that E3SM expects when running a hindcast with prescribed ocean/ice conditions. NOAA OI data is currently the only supported option for this.
-
-Several options are implemented in the `sstice_slice_and_remap()` routine to control how the time coordinate of this data is handled:
-```
-time_slice_method='match_atmos'   match the time coordinate with the date of the atmospheric initial condition
-time_slice_method='initial'       use the first time index of the SST and sea ice data
-time_slice_method='use_all'       remap all times provided for transient SSTs
+# large RRM grid: the same arguments, one task per node
+srun -N 8 --ntasks-per-node=1 -c 256 hiccup ic <same arguments>
 ```
 
-For more information on the difference between these approaches see this wiki page => [Fixed vs. Transient SST](https://github.com/E3SM-Project/HICCUP/wiki/Fixed-vs.-Transient-SST)
+`scripts/run_hiccup_ic.sh` wraps the `srun` call in an sbatch script for Perlmutter CPU nodes.
 
-The first two methods will yield a simulation with SST and sea ice conditions that are "fixed" at the time of initialization, while the third option provides a simple way to produce a simulation with transient SST and sea ice conditions. 
+What each task does:
 
-We plan to implement other methods in the future for handling the time of SST data 
-to be more flexible for high-res runs, such as specifying a specific window of 
-SST/ice data to remap and include in the file output file. 
+1. Task 0 creates the output if it does not exist, with the run settings in its global attributes. It writes the CDF5 header itself and sizes the file without writing any data, so this takes well under a second on any grid. On Lustre the new file is striped over 32 OSTs (`--stripe-count`). The other tasks wait for it. A rerun with different settings is refused unless `--force` is given.
+2. Each task reads the source into memory, then fills its share of column chunks (`--chunk`, 1M columns by default), skipping chunks already done. Each chunk is written straight into its byte range of the file by a background thread while the next chunk is computed, and then its flag in the `chunk_done` variable is set. Restart state lives in the output file, so there is nothing else to clean up.
+3. Once every chunk is done, task 0 checks sampled columns and writes the result into `check_status` and `check_report`, as well as the log. `hiccup check --out IC.nc` runs the check again.
 
---------------------------------------------------------------------------------
+The check covers completeness, finite values and ranges, non-negative moisture and ozone, supersaturation, agreement of `phis` with the topography file, and hydrostatic consistency: the 500 hPa height recomputed from ps, T, qv and `PHIS_d`, against the source's analysed 500 hPa height. The last one needs a pressure-level file with ERA5 `z` or MERRA-2 `H` (`--ref-pl`, or found in `--src-dir`).
 
-### Land Model Initial Conditions
+### Inputs
 
-HICCUP does not currently support the generation of land model initial condition
-files. This might be possible with the data available from ERA5, but the current
-recommendation is to spin up the land model for 5-10 years leading up to the 
-desired initialization date using the standalone land model forced by the data
-atmosphere component. 
+| `--source` | Data | Files (`--src-dir` finds them by these names) | How to get them |
+|---|---|---|---|
+| `era5-ml` | ERA5, 137 hybrid levels | `ERA5.ml.<date>.<hh>.{3d.nc,sfc.nc,ab.txt}` | `hiccup get era5-ml` |
+| `ifs-ml` | IFS operational analysis, 91 or 137 levels | `IFS.ml.<date>.<hh>.{3d.nc,sfc.nc,ab.txt}` | `scripts/request_ifs_ml.py` (MARS access), then `scripts/grib_to_nc.sh` |
+| `merra2-ml` | MERRA-2 `inst3_3d_asm_Nv`, 72 levels | `MERRA2_*.inst3_3d_asm_Nv.<yyyymmdd>.nc4` | `scripts/download_merra2_nv.sh` |
+| `era5-pl` | ERA5, 37 pressure levels | `ERA5.{atm,sfc}.<date>.<hh>.nc` | CDS |
+| `merra2-pl` | MERRA-2 `inst3_3d_asm_Np`, 42 pressure levels | `MERRA2_*.inst3_3d_asm_Np.<yyyymmdd>.nc4` | GES DISC |
 
---------------------------------------------------------------------------------
+`--atm`, `--sfc` and `--ab` name files directly instead. Use model levels when you can. With pressure-level input, levels that are underground at neighbouring source points leak into the horizontal interpolation near steep terrain, and the source column is already tens of meters off its own analysed 500 hPa height over the big mountain ranges before any adjustment.
 
-### Generating HICCUP Initial Conditions
+The target grid comes from a topography file with `lat_d`, `lon_d` and `PHIS_d`, and the output columns follow its `ncol_d` order. The target levels come from a vertical grid file with `hyam`, `hybm`, `hyai`, `hybi` (and optionally `P0`), such as those in `files_vert/`.
 
-After the input data is obtained, HICCUP can be used to generate initial conditions 
-by editing and running one of the scripts in `template_hiccup_scripts`, such as 
-`template_hiccup_scripts/create_EAM_IC_from_ERA5-NOAA.py`. This script orchestrates
-the workflow for generating the atmosphere initial condition as well as the
-SST/sea-ice data file.
+### EAM output
 
-The HICCUP workflow centers on a "hiccup_data" object that carries the information 
-needed for processing the data as well as class methods for processing the data. 
-There is also a python dictionary of temporary file names that are used to store 
-the data for each variable during processing. This approach of separating the 
-data variables may seem odd, but it is necessary for very large datasets, so it 
-was adopted to avoid supporting multiple workflows. Currently, this dict of files
-and the final output file is separate from the hiccup_data object, but we are 
-considering putting these into the hiccup_data object to simplify the workflow.
+`--target eam` writes an EAM v3 IC: `T`, `U`, `V`, `Q`, `CLDLIQ`, `CLDICE`, `O3` (mass mixing ratio), `PS` and `PHIS`, laid out `(time, lev, ncol)`. It has no surface fields (`TS`, `TS1`-`TS4`, `ICEFRAC`, `SNOWHICE`), since EAM's IC readers never read them; the surface state comes from the coupler. `PHIS` is not read by EAM either, which takes it from the topography file, but it records the surface the IC was built for. The numbers are the same as for EAMxx: only the names, the layout and the ozone units differ.
 
-HICCUP is designed to be as modular as possible, but the order in which the input 
-data are processed is very important. The most important part of this is the 
-regridding and surface adjustment sections. The process must start with the 
-horizontal regridding, which alters the surface topography and requires an 
-adjustment of surface temperature and pressure. The variable renaming and 
-adjustment of time and date information is also done after the horizontal 
-regridding. The vertical regridding is the last step in this process because it 
-must follow the surface adjustment.
+### Vertical-only and horizontal-only runs
 
---------------------------------------------------------------------------------
+No mode flag is needed. `--horiz` and `--vert` each say what changes, and either can say "nothing":
 
-### Running a Hindcast
+| Run | `--horiz` | `--vert` | Typical use |
+|---|---|---|---|
+| Full remap | `bicubic` (default) or `bilinear` | levels file | Reanalysis to a model IC |
+| Horizontal only | `bicubic` or `bilinear` | `same` | Reanalysis on its own model levels |
+| Vertical only | `none` | levels file | An IC moved from L80 to L128 on the same grid |
+| IC to IC | `kdtree` (default for `--source ic`) | levels file or `same` | A spun-up IC moved to another np4 grid |
 
-See the [wiki article here](https://github.com/E3SM-Project/HICCUP/wiki/Running-a-Hindcast-with-HICCUP-Initial-Conditions)
+A vertical-only run reads an existing EAMxx or EAM IC (`--source ic --atm IC.nc`) that is on the `--topo` grid. The surface adjustment still runs: with `--src-topo` the same file as `--topo`, ps is unchanged to round-off (about 1e-10 Pa, so not bit for bit), and with a different smoothing of the same grid, ps moves to the new surface. `--src-topo` is the topography file the source IC was made for; it can be left out only for ICs that HICCUP 2 made, whose `phis` is `PHIS_d`. (A HICCUP 1.x IC's `phis` is the remapped reanalysis surface, up to 2 km off.)
 
---------------------------------------------------------------------------------
-
-### Plotting Initial Condition Data
-
-#### ncview
-
-The [ncview](https://cirrus.ucsd.edu/ncview/) tool works well for visualizing atmospheric data, but it is limited to rectilinear grids, such as the common equiangular lat/lon grids. Therefore, in order to use `ncview` the user must remap the unstructured HICCUP initial condition data onto a suitable grid.
-
-##### How to remap HICCUP data for visualization
-
-The `ncremap` tool within the [NCO](http://nco.sourceforge.net/) library is capable of creating these grid files and remapping the data. The documentation ([https://nco.sourceforge.net/nco.html](https://nco.sourceforge.net/nco.html)) is a good resource for understanding how to do this.
-
-Here's an example of what the remapping task might look like:
-
-```shell
-NE=30
-SRC_GRID=ne${NE}pg2
-
-DST_NY=180
-DST_NX=360
-DST_GRID=${DST_NY}x${DST_NX}
-
-GRID_ROOT=???
-MAPS_ROOT=???
-
-SRC_GRID_FILE=${GRID_ROOT}/${SRC_GRID}_scrip.nc
-DST_GRID_FILE=${GRID_ROOT}/${DST_GRID}_scrip.nc
-MAP_FILE=${MAPS_ROOT}/map_${SRC_GRID}_to_${DST_GRID}_traave.nc
-
-# generate model grid file
-GenerateCSMesh --alt --res ${NE} --file ${GRID_ROOT}/ne${NE}.g
-GenerateVolumetricMesh --in ${GRID_ROOT}/ne${NE}.g --out ${GRID_ROOT}/ne${NE}pg2.g --np 2 --uniform
-ConvertMeshToSCRIP --in ${GRID_ROOT}/ne${NE}pg2.g --out ${GRID_ROOT}/ne${NE}pg2_scrip.nc
-
-# generate destination (lat/lon) grid file
-ncremap -g ${DST_GRID_FILE} -G ttl="Equi-Angular grid, dimensions ${DST_GRID}, cell edges on Poles/Equator and Prime Meridian/Date Line"#latlon=${DST_NY},${DST_NX}#lat_typ=uni#lon_typ=grn_wst
-
-# generate map file
-ncremap -6 --alg_typ=traave --grd_src=$SRC_GRID_FILE --grd_dst=$DST_GRID_FILE --map=$MAP_FILE
-
-# apply the map to a HICCUP file
-ncremap -m $MAP_FILE hiccup_ic.nc hiccup_ic_${DST_GRID}.nc
+```bash
+hiccup ic --source ic --atm IC_L80.nc --src-topo topo.nc --topo topo.nc \
+          --horiz none --vert files_vert/L128_for_E3SMv4_c20260820.nc \
+          --date 2011-05-19 --hour 18 --out IC_L128.nc
 ```
 
-#### ncvis
+Fields beyond T, U, V, q, condensate and ozone, such as P3 number concentrations, rime or TKE in a spun-up EAMxx state, are carried over when the source and target are the same model: every `(ncol, lev)` and `(ncol, ilev)` field, mixing ratios and number concentrations (units kg/kg, 1/kg, #/kg, mol/mol) through the mass-conserving remap, everything else linear in ln p. Fields that describe the levels themselves (`p_mid`, `pseudo_density`, `z_int` and the like) are dropped, since they follow from the new ps and levels. The date in the IC (`date`, `datesec`) must match `--date` and `--hour`.
 
-The [ncvis](https://github.com/SEATStandards/ncvis) tool is a great way to visualize unstructured data, and can help provide a sanity check of HICCUP generated initial condition data. Although, some users have reported difficulties installing this into their conda env.
+`--vert same` keeps the source's hybrid levels (ERA5/IFS model levels, MERRA-2 model levels, or an IC's). `--horiz none --vert same` is refused, since it would only copy the file.
 
-#### Included Plotting Scripts
+### IC to IC
 
-A plotting script is included in the repo (`utilities/plot.sanity_check.py`) that allows for customizable plots of the final HICCUP initial condition data.
+`--source ic --horiz kdtree` moves an existing IC to another np4 grid, such as an ne1024 state onto a CONUS RRM. The source nodes go into a KD-tree (scipy) on the unit sphere, so no grid file, map or element connectivity is needed: only the source's coordinates (its own `lat`, `lon`, or `lat_d`, `lon_d` from `--src-topo`) and the target topography. Each target column is a weighted sum of nearby source columns:
 
---------------------------------------------------------------------------------
+- Where the target is about as fine as the source or finer, a local linear fit: weighted least squares of a + bx + cy over the 8 nearest source nodes in the tangent plane at the target. It is second-order accurate, and a target that sits on a source node copies it, so remapping onto the source's own grid gives the same answer as `--horiz none`.
+- Where the target spacing is more than 1.3 times the source spacing, a Gaussian-weighted average of the source nodes within 1.5 target spacings (width 0.5 target spacings), so detail the target cannot hold is averaged out rather than aliased. The spacing of each grid is estimated locally, so an RRM source or target switches method where its resolution changes.
 
-### Utility Scripts
+Mixing ratios and number concentrations are limited to the range of their source nodes, winds go as 3D vectors, and ps as ln ps. After that the columns go through the same surface adjustment, vertical remap and carried-over fields as a vertical-only run, so `--src-topo` has the same role and the same rule (required unless HICCUP 2 made the IC).
 
-Various useful scripts are included in `utilities/` that can help identify issues in the initial condition files that HICCUP produces.
+```bash
+hiccup ic --source ic --atm ne1024_IC.nc --src-topo ne1024_topo.nc --topo conus_1024x2_topo.nc \
+          --vert files_vert/L128_for_E3SMv4_c20260820.nc --date 2011-05-19 --hour 18 \
+          --out conus_1024x2_IC.nc
+```
 
-* `utilities/chk.data.py <file>` - This script checks for invalid values, such as `Inf` and `NaN`.
+Every task builds the tree over the whole source (on Perlmutter, 23 s and 4.5 GB for an ne1024 source). For an IC to IC run each task takes a contiguous range of chunks, so its targets form a compact region, with the ranges sized so that each task needs about the same number of source columns (estimated from the local grid spacings, since a chunk of a coarse RRM region covers far more of the source than a chunk of its fine region), and reads the source columns that region needs once, before it starts on those chunks: each variable in a few large reads, reading through gaps of up to `--read-gap` MB (default 4) rather than starting a new read, and keeping only the needed columns, in the file's precision. Reading the columns each block needed as it went turned out to be bound by the number of reads on Perlmutter's file systems. If the needed columns do not fit in 1.25 x `--read-buffer` GB per task (default 32), the task's chunks are taken in groups of about equal size that each fit in `--read-buffer`. The log reports the time to find each task's source columns and, for each group, how many it needed, the time to read them, the number of reads and the bytes read; a chunk's `compute` time no longer includes reads.
 
-* `utilities/chk.stats.py  <file>` - This script is currently outdated and needs an update, but the idea was to iterate over a fixed list of important variables and print summary statistics to check for unreasonably high or low values.
+## SST and sea ice
 
-* `utilities/find_bad_values.py --file=<file>` - Similar to `chk.stats.py`, this script was created when debugging a curious issue where the surface adjustment step was creating odd patterns over ocean regions. It was so helpful that I decided to leave it in the repo.
+`hiccup sstice` writes the SST and sea-ice file for the data ocean on a 1 degree grid (`--res` for another spacing), with `SST_cpl` [deg C] and `ice_cov` [fraction] as HICCUP 1.x did. It is pure numpy: each target cell is the area-weighted mean of the valid source cells it overlaps, SST over land is filled linearly in longitude and then from the nearest latitude row, and missing ice is set to 0.
 
---------------------------------------------------------------------------------
+```bash
+hiccup sstice --source noaa --sst sst.day.mean.2011.nc --ice icec.day.mean.2011.nc \
+              --date 2011-05-19 --out sstice.2011-05-19.nc
+hiccup sstice --source era5 --sfc ERA5.sfc.2011-05-19.18.nc --date 2011-05-19 --hour 18 \
+              --out sstice.2011-05-19.nc
+```
 
-### Hindcast Analysis and Validation
+## Getting the data
 
-The task of analyzing the hindcast output data is up to user, although 
-HICCUP may incorporate some simple skill/error metrics in the future. For now, we have 
-included a few simple scripts for obtaining and remapping ERA5 validation data.
+```bash
+# ERA5 model levels from CDS: tape retrievals queue, so submit and download separately
+hiccup get era5-ml submit   --dir $SRC --date 2011-05-19 --hour 18
+hiccup get era5-ml status   --dir $SRC
+hiccup get era5-ml download --dir $SRC      # also converts to netCDF if ecCodes is on the PATH
 
-  `get_validation_data.ERA5.py`
+# NOAA OISST v2 daily SST and ice for a year
+hiccup get noaa-oisst --dir $SST --year 2011
+```
 
-  `remap.validation_data.ERA5.py`
+`hiccup get era5-ml` needs `pip install './[get]'` (the `ecmwf-datastores-client` package) and a CDS key in `~/.cdsapirc`. The GRIB to netCDF conversion uses the ecCodes command-line tools, which E3SM-Unified provides; without them, `scripts/grib_to_nc.sh` does the same step later. IFS analyses need MARS access through `scripts/request_ifs_ml.py`.
 
-These scripts are configured to obtain a set of atmospheric fields on common 
-pressure levels, like U200 and Z500, that are typically used for calculating 
-forecast skill. The remap script is configured to put the data on a relatively 
-coarse 2 degree grid in order to simplify the calculation of global metrics. 
+## Method
 
---------------------------------------------------------------------------------
+In short, per target column (the full description is in [docs/method.md](docs/method.md)):
 
-### Testing
+1. **Horizontal**, from the regular lat-lon source grid to each target node, along the source levels. Bicubic (Keys) by default, bilinear with `--horiz bilinear`. Moisture, condensate and ozone are limited to the range of the surrounding 2x2 source points, so no new extremes or negative values appear. Winds are interpolated as 3D Cartesian vectors and projected back onto east and north, which stays correct near and across the poles.
+2. **Surface adjustment** to the model topography, the standardized `surface-adjust v1` (`hiccup/surface.py`). Where the model surface is above the source surface, ln p is interpolated in geopotential within the source column. Where it is below, ps comes from extrapolating the source surface virtual temperature at 6.5 K/km, capped at 290.5 K (Trenberth et al. 1993), and T below the source surface follows the same profile, so ps and T stay hydrostatically consistent. Near the ground the winds are looked up at a terrain-following pressure, blending to plain pressure matching over the lowest 150 hPa (`--wind-tf-depth`, 0 for pressure matching).
+3. **Vertical remap** to the target hybrid levels: T and winds linear in ln p; qv, condensate and ozone by a mass-conserving, slope-limited piecewise-linear remap.
+4. **State adjustment**: supersaturation over liquid removed with EAMxx's Murphy-Koop formula, qv floored at 1e-12, ozone converted to volume mixing ratio, and snow (ERA5/IFS `cswc`) added to cloud ice unless `--no-snow-to-ice`.
 
-For simple testing of HICCUP functionality the repo includes low-resolution test data from ERA5 and NOAA in the `test_data` folder. These files are used by the `test_scripts/test.*` to exercise the typical HICCUP workflow for generating model input data from observation data and reanalysis. There are also remapping scripts that can be used to regenerate the low-res test data.
+Every output records `hiccup_version`, `surface_adjust_method`, the interpolation and wind settings, the input files and the full run configuration in its global attributes. Any change to the surface adjustment bumps the method name, not just the package version.
 
-To run all unit tests simply type `python test_scripts/unit_test_all.py`. 
+The surface adjustment can also be called on arrays a script already has in memory:
 
---------------------------------------------------------------------------------
+```python
+from hiccup.surface import adjust_columns
+ps_model, T_model = adjust_columns(a_full, b_full, ps_src, phis_src, T, qv, phis_model, hyam, hybm)
+```
 
-### Development Plans
+## Tests
 
-Below are issues that will be addressed by future development:
+```bash
+pip install './[test]'
+python -m pytest -q
+```
 
-- **Replace NCO commands with python for better scalability** - As we move towards routinely running global cloud resolving simulations we have found that various parts of HICCUP do not scale well. These issues have been addressed in an iterative fashion, but as more of this type of issue comes up it seems that a redesign might be helpful to make HICCUP more robust. NCO will still be required for many tasks, but I think many things could be streamlined and improved if they were done in python/xarray. This would also allow more careful control of the memory footprint for very large grids.
-- **Need to expand RRM wiki pages** - There is currently a place-holder page for this, but it needs to be fleshed out to describe the unique challenges that come with RRM cases.
-- **Add simple template run scripts for E3SM hindcasts and land spin-up** - I have many scripts for these things that are much simpler than the standard [monolithic] E3SM run script for production coupled runs, but they are specific to individual machines and file systems. A more general and simplified script for this could be helpful for new users.
-- **Fix support for using ERA5 SST and sea-ice** - I forget what the issue was here, but this has been requested a few times and I think it would be a valuable feature to have.
-- **Add support for ERA5 model level data** - I haven't looked into this enough, but the few times I tried to get this working revealed some limitations related to the vertical interpolation. This has been requested many times, but it does not appear to be a trivial effort to implement.
-- **Add support for CFSR / GFS / MERRA / JRA55** - This has proven difficult due to the ways these datasets are organized. ERA5 offers a lot of flexibility to facilitate an automated workflow, but other datasets have a single format that must be accommodated. For example, if files are only offered as one variable per file with multiple time steps then a user who needs a single initial condition file at 00Z will have to download orders of magnitude more data than they need, and the HICCUP back-end will require special exceptions for how to load each dataset and how the input arguments are structured, which will also require many more specialized checks to ensure the data is self-consistent, which seems error-prone. 
+The tests include Ben's analytic kernel tests, a regression test that pins the surface adjustment on a fixed set of columns, and end-to-end runs on synthetic model-level data and on the low-resolution ERA5 pressure-level data in `test_data/`. A drift test compares the physical constants and the saturation formula with EAMxx's own source (from E3SM master on GitHub, or a local checkout named by `E3SM_ROOT`; it skips when neither is reachable).
 
+## Credits
 
---------------------------------------------------------------------------------
-
+The method and the numerical kernels are Ben Hillman's ([eamxx-reanalysis-ic](https://github.com/brhillman/eamxx-reanalysis-ic)). HICCUP 1.x and the packaging are Walter Hannah's.
