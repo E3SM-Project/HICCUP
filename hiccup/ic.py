@@ -291,10 +291,10 @@ def check_not_input(out, cfg):
     """Refuse an output path that is one of the inputs, which --force (or
     the .partial file) would otherwise delete."""
     keys = ('atm', 'sfc', 'ab', 'topo', 'vert', 'src_topo', 'ref')
-    real = os.path.realpath(out)
+    real = (os.path.realpath(out), os.path.realpath(out + '.partial'))
     for k in keys:
         f = cfg.get(k)
-        if f and f != 'same' and real in (os.path.realpath(f), os.path.realpath(f + '.partial')):
+        if f and f != 'same' and os.path.realpath(f) in real:
             raise ValueError(f'the output {out} is also the --{k.replace("_", "-")} input')
 
 

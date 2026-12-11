@@ -4,6 +4,7 @@ restart flags live in the file; several tasks give the same file as one.
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -226,6 +227,12 @@ def test_output_that_is_an_input_refused(inputs, tmp_path):
         with pytest.raises(ValueError, match=f'--{k}'):
             make_ic(cfg[k], cfg, task=0, ntasks=1, force=True, log=quiet)
         assert os.path.exists(cfg[k])
+    # nor an input named like the .partial file made next to the output
+    sfc = str(tmp_path / 'ic.nc.partial')
+    shutil.copy(cfg['sfc'], sfc)
+    with pytest.raises(ValueError, match='--sfc'):
+        make_ic(str(tmp_path / 'ic.nc'), config(inputs, sfc=sfc), task=0, ntasks=1, log=quiet)
+    assert os.path.exists(sfc)
 
 
 def test_surface_file_on_another_grid_refused(inputs, tmp_path):
