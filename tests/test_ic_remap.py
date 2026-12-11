@@ -371,16 +371,18 @@ def test_cache_packed_and_valid_range(grids, tmp_path):
 
 
 def test_small_read_buffer_same_answer(grids, tmp_path):
-    """A read buffer too small for one chunk's sources: one group per chunk,
-    the same file bit for bit."""
+    """A read buffer too small for one chunk's sources: each chunk is
+    remapped in blocks that read only their own sources, the same file bit
+    for bit."""
     a, b = str(tmp_path / 'big.nc'), str(tmp_path / 'small.nc')
     logs = []
     assert make_ic(a, remap_config(grids, 12), task=0, ntasks=1, log=quiet) == 0
     assert make_ic(b, remap_config(grids, 12), task=0, ntasks=1, log=logs.append,
                    buffer_gb=1e-6) == 0
     nchunk = -(-len(np4_grid(12)[0]) // 700)
-    assert sum(bool(re.search(r'chunks \d+-\d+: ', s)) for s in logs) == nchunk
-    assert any('WARNING: one chunk draws on' in s for s in logs)
+    assert sum(bool(re.search(r'chunk \d+: .* remapped in about \d+ blocks', s))
+               for s in logs) == nchunk
+    assert not any(re.search(r'about 1 blocks', s) for s in logs)
     with nc.Dataset(a) as x, nc.Dataset(b) as y:
         for v in CORE + ('nc', 'tke', 'w_int', 'ps'):
             np.testing.assert_array_equal(x[v][:], y[v][:], err_msg=v)
