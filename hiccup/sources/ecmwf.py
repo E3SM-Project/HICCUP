@@ -5,7 +5,7 @@ on pressure levels.
 import netCDF4 as nc
 import numpy as np
 
-from hiccup.sources.common import check_grid, level_last, read_var, time_index
+from hiccup.sources.common import check_grid, level_last, read_var, same_grid, time_index
 from hiccup.sources.source import Source
 
 
@@ -18,6 +18,7 @@ def read_ecmwf_ml(atm_file, sfc_file, ab_file, fields, hour, date=None):
     with nc.Dataset(atm_file) as a, nc.Dataset(sfc_file) as s:
         lat, lon = a['latitude'][:].data, a['longitude'][:].data
         lat, lon = check_grid(lat, lon)
+        same_grid(s, lat, lon, sfc_file)
         ab = np.loadtxt(ab_file)
         ah, bh = ab[:, 0], ab[:, 1]
         lev = a['level'][:].data.astype(int)
@@ -46,6 +47,7 @@ def read_era5_pl(atm_file, sfc_file, fields, hour, date=None):
     with nc.Dataset(atm_file) as a, nc.Dataset(sfc_file) as s:
         lat, lon = a['latitude'][:].data, a['longitude'][:].data
         lat, lon = check_grid(lat, lon)
+        same_grid(s, lat, lon, sfc_file)
         plev = a['pressure_level'][:].data * 100.0
         order = np.argsort(plev)                     # top -> bottom
         plev = plev[order]

@@ -217,3 +217,63 @@ def test_check_catches_bad_ps_and_empty_z500_sample(tmp_path):
     w.close()
     ok, lines = run_check(out, nsample=ncol, ref_pl=atm)
     assert not ok and any('nonpositive ps' in s for s in lines)
+
+
+def test_output_that_is_an_input_refused(inputs, tmp_path):
+    """--force must never delete an input given as the output path."""
+    cfg = config(inputs)
+    for k in ('atm', 'topo'):
+        with pytest.raises(ValueError, match=f'--{k}'):
+            make_ic(cfg[k], cfg, task=0, ntasks=1, force=True, log=quiet)
+        assert os.path.exists(cfg[k])
+
+
+def test_surface_file_on_another_grid_refused(inputs, tmp_path):
+    """A surface file with the latitudes flipped would line up wrongly."""
+    cfg = config(inputs)
+    sfc = str(tmp_path / 'sfc_flipped.nc')
+    with nc.Dataset(cfg['sfc']) as a, nc.Dataset(sfc, 'w') as b:
+        for d in a.dimensions.values():
+            b.createDimension(d.name, None if d.isunlimited() else len(d))
+        for name, v in a.variables.items():
+            w = b.createVariable(name, v.dtype, v.dimensions)
+            w.setncatts({k: v.getncattr(k) for k in v.ncattrs()})
+            w[:] = v[::-1] if name == 'latitude' else v[:]
+    with pytest.raises(ValueError, match='not on the grid'):
+        make_ic(str(tmp_path / 'ic.nc'), config(inputs, sfc=sfc), task=0, ntasks=1, log=quiet)
+
+
+def test_reference_given_on_resume_is_used(tmp_path):
+    """A --ref-pl given when resuming wins over the stored (empty) one."""
+    atm = os.path.join(TEST_DATA, 'HICCUP_TEST.ERA5.atm.low-res.nc')
+    sfc = os.path.join(TEST_DATA, 'HICCUP_TEST.ERA5.sfc.low-res.nc')
+    topo = os.path.join(TEST_DATA, 'USGS-topo_ne30-np4_smoothedx6t_20260403.nc')
+    out = str(tmp_path / 'ic.nc')
+    kw = dict(source='era5-pl', atm=atm, sfc=sfc, topo=topo, vert=VERT, date='2008-10-01', hour=0)
+    make_ic(out, make_config(**kw), task=0, ntasks=1, check=False, log=quiet)
+    lines = []
+    assert make_ic(out, make_config(ref=atm, **kw), task=0, ntasks=1, log=lines.append) == 0
+    assert any('z500 (recomputed' in s for s in lines)
+
+
+def test_check_fails_without_finite_z500_reference(tmp_path):
+    atm = os.path.join(TEST_DATA, 'HICCUP_TEST.ERA5.atm.low-res.nc')
+    sfc = os.path.join(TEST_DATA, 'HICCUP_TEST.ERA5.sfc.low-res.nc')
+    topo = os.path.join(TEST_DATA, 'USGS-topo_ne30-np4_smoothedx6t_20260403.nc')
+    out = str(tmp_path / 'ic.nc')
+    cfg = make_config(source='era5-pl', atm=atm, sfc=sfc, topo=topo, vert=VERT,
+                      date='2008-10-01', hour=0)
+    make_ic(out, cfg, task=0, ntasks=1, check=False, log=quiet)
+    ref = str(tmp_path / 'ref.nc')
+    with nc.Dataset(atm) as a, nc.Dataset(ref, 'w') as b:
+        for d in a.dimensions.values():
+            b.createDimension(d.name, None if d.isunlimited() else len(d))
+        for name in ('pressure_level', 'latitude', 'longitude', 'valid_time', 'z'):
+            if name not in a.variables:
+                continue
+            v = a[name]
+            w = b.createVariable(name, v.dtype, v.dimensions)
+            w.setncatts({k: v.getncattr(k) for k in v.ncattrs() if k != '_FillValue'})
+            w[:] = np.full(v.shape, np.nan) if name == 'z' else v[:]
+    ok, lines = run_check(out, nsample=200, ref_pl=ref)
+    assert not ok and any('no finite reference' in s for s in lines)

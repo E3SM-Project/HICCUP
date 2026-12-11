@@ -230,3 +230,27 @@ def test_vert_same_keeps_source_levels(ics, tmp_path):
         np.testing.assert_array_equal(o['hybi'][:], ab[:, 1])
         assert len(o.dimensions['lev']) == ab.shape[0] - 1
         assert nc.chartostring(o['check_status'][:]) == 'passed'
+
+
+def test_pole_winds_turned_to_target_longitude():
+    """--horiz none: a pole column whose longitude differs between the source
+    and --topo gets its winds in the target's east/north basis; the other
+    columns are left as they are."""
+    from hiccup.ic import rotate_pole_winds
+    lat = np.array([90.0, 10.0, -90.0])
+    lon = np.array([90.0, 20.0, 0.0])
+    slat, slon = lat.copy(), np.array([0.0, 20.0, 0.0])
+    u = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+    v = np.array([[0.0, 1.0], [7.0, 8.0], [9.0, 10.0]])
+    cols = dict(u=u.copy(), v=v.copy())
+    rotate_pole_winds(cols, (slat, slon), lat, lon)
+    # on the north pole, east for lon 0 is south for lon 90
+    np.testing.assert_allclose(cols['u'][0], [0.0, 1.0], atol=1e-12)
+    np.testing.assert_allclose(cols['v'][0], [-1.0, -2.0], atol=1e-12)
+    np.testing.assert_array_equal(cols['u'][1:], u[1:])
+    np.testing.assert_array_equal(cols['v'][1:], v[1:])
+    # and back again
+    rotate_pole_winds(cols, (lat, lon), slat, slon)
+    np.testing.assert_allclose(cols['u'], u, atol=1e-12)
+    np.testing.assert_allclose(cols['v'], v, atol=1e-12)
+    rotate_pole_winds(cols, None, lat, lon)
