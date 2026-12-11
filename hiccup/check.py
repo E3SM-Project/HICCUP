@@ -109,7 +109,11 @@ def run_check(out, nsample=20000, ref_pl=None):
     w.close()
     pm = hyam[None, :] * P0 + hybm[None, :] * d['ps'][:, None]
     pi = hyai[None, :] * P0 + hybi[None, :] * d['ps'][:, None]
-    qs = np.vectorize(qsat_liq)(d['t'], pm)
+    # only where T and p are usable: other points have already failed above,
+    # and qsat_liq would divide by zero at T = 0
+    good = np.isfinite(d['t']) & (d['t'] > 0) & np.isfinite(pm) & (pm > 0)
+    qs = np.full(pm.shape, np.inf)
+    qs[good] = np.vectorize(qsat_liq, otypes=[np.float64])(d['t'][good], pm[good])
     ss = int((d['qv'] > qs * (1 + 1e-5)).sum())
     lines.append(f'  supersaturated points (liquid): {ss}')
     ok &= ss == 0
