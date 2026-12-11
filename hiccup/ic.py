@@ -447,10 +447,12 @@ def split_groups(fps, colb, buffer_gb, overflow=READ_OVERFLOW):
 
 
 def remap_groups(ic, remap, topo, todo, pairs, buffer_gb, task, log, gap_mb=READ_GAP_MB):
-    """IC to IC: yield (i, (c0, c1), reader) for the chunks todo, in groups
-    whose source columns fit in buffer_gb (split_groups). For each group the
-    source columns all its chunks draw on are read once
-    (hiccup.sources.ic.ICCache) and reader serves them."""
+    """IC to IC: yield (i, (c0, c1), reader, budget) for the chunks todo, in
+    groups whose source columns fit in buffer_gb (split_groups). For each
+    group the source columns all its chunks draw on are read once
+    (hiccup.sources.ic.ICCache) and reader serves them. A chunk whose own
+    sources do not fit is remapped in smaller blocks of targets (budget
+    pairs, against pairs for the others), each reading just its sources."""
     t0 = time.time()
     fps = []
     for i, (c0, c1) in todo:
@@ -461,24 +463,33 @@ def remap_groups(ic, remap, topo, todo, pairs, buffer_gb, task, log, gap_mb=READ
     groups = split_groups(fps, colb, buffer_gb)
     log(f'task {task}: source columns of {len(todo)} chunks found in {time.time() - t0:.1f} s; '
         f'{len(groups)} read group(s)')
-    # a group is at least one chunk, so one chunk's sources can outgrow the buffer
-    big = max((fps[g[0]].size for g in groups if len(g) == 1), default=0)
-    if big * colb > READ_OVERFLOW * buffer_gb * 1e9:
-        log(f'task {task}: WARNING: one chunk draws on {big * colb / 1e9:.1f} GB of source '
-            f'columns, more than --read-buffer {buffer_gb:g} GB allows; it is read whole. '
-            'Use a smaller --chunk (or a larger --read-buffer, if memory allows)')
+    cap = READ_OVERFLOW * buffer_gb * 1e9 / colb
+    gap_bytes = int(gap_mb * 1e6)
     for g in groups:
+        if len(g) == 1 and fps[g[0]].size > cap:
+            # a group is at least one chunk: read this one block by block instead
+            nblock = int(np.ceil(fps[g[0]].size / cap))
+            log(f'task {task}: chunk {todo[g[0]][0]}: {fps[g[0]].size} source columns '
+                f'({fps[g[0]].size * colb / 1e9:.1f} GB) exceed --read-buffer; remapped in '
+                f'about {nblock} blocks, each reading its own sources')
+            fps[g[0]] = None
+
+            def reader(idx):
+                return ICCache(ic, idx, gap_bytes=gap_bytes).gather(idx)
+
+            yield todo[g[0]][0], todo[g[0]][1], reader, max(1, pairs // nblock)
+            continue
         union = fps[g[0]] if len(g) == 1 else np.unique(np.concatenate([fps[k] for k in g]))
         for k in g:
             fps[k] = None
         t1 = time.time()
-        cache = ICCache(ic, union, gap_bytes=int(gap_mb * 1e6))
+        cache = ICCache(ic, union, gap_bytes=gap_bytes)
         log(f'task {task}: chunks {todo[g[0]][0]}-{todo[g[-1]][0]}: {union.size} source columns '
             f'({cache.nbytes / 1e9:.1f} GB) read in {time.time() - t1:.1f} s ({cache.reads} reads, '
             f'{cache.bytes_read / 1e9:.1f} GB), rss {rss_gb():.1f} GB')
         del union
         for k in g:
-            yield todo[k][0], todo[k][1], cache.gather
+            yield todo[k][0], todo[k][1], cache.gather, pairs
         del cache
 
 
@@ -533,9 +544,9 @@ def run_chunks(out, cfg, task, ntasks, log, buffer_gb=READ_BUFFER_GB, gap_mb=REA
         items = remap_groups(ic, remap, topo, todo, PAIRS_PER_COLUMN * cfg['chunk'], buffer_gb,
                              task, log, gap_mb)
     else:
-        items = ((i, c, None) for i, c in todo)
+        items = ((i, c, None, None) for i, c in todo)
     try:
-        for i, (c0, c1), reader in items:
+        for i, (c0, c1), reader, budget in items:
             t1 = time.time()
             # missing (masked) values become NaN, so the finite test below catches them
             lat, lon, phis = (np.ma.filled(np.ma.asarray(topo[k][c0:c1], np.float64), np.nan)
@@ -547,8 +558,7 @@ def run_chunks(out, cfg, task, ntasks, log, buffer_gb=READ_BUFFER_GB, gap_mb=REA
                                                     cfg['horiz'] == 'bicubic', cfg['wind_tf_depth'])
             elif remap is not None:
                 out_g, diag, ps_src = process_ic_remap(ic, remap, vert, lat, lon, phis,
-                                                       cfg['wind_tf_depth'],
-                                                       PAIRS_PER_COLUMN * cfg['chunk'],
+                                                       cfg['wind_tf_depth'], budget,
                                                        reader=reader)
                 reader = None
             else:
