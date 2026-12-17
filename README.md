@@ -38,7 +38,7 @@ What each task does:
 2. Each task reads the source into memory, then fills its share of column chunks (`--chunk`, 1M columns by default), skipping chunks already done. Each chunk is written straight into its byte range of the file by a background thread while the next chunk is computed, and then its flag in the `chunk_done` variable is set. Restart state lives in the output file, so there is nothing else to clean up.
 3. Once every chunk is done, task 0 checks sampled columns and writes the result into `check_status` and `check_report`, as well as the log. `hiccup check --out IC.nc` runs the check again.
 
-The check covers completeness, finite values and ranges, non-negative moisture and ozone, supersaturation, agreement of `phis` with the topography file, and hydrostatic consistency: the 500 hPa height recomputed from ps, T, qv and `PHIS_d`, against the source's analysed 500 hPa height. The last one needs a pressure-level file with ERA5 `z` or MERRA-2 `H` (`--ref-pl`, or found in `--src-dir`).
+The check covers completeness, finite values and ranges, non-negative moisture and ozone, supersaturation, agreement of `phis` with the topography file, and hydrostatic consistency: the 500 hPa height recomputed from ps, T, qv and `PHIS_d`, against the source's analysed 500 hPa height. The last one needs a pressure-level file with ERA5 `z` or MERRA-2 `H` (`--ref-pl`, or found in `--src-dir`). Where an IC to IC run averaged onto a coarser grid, the IC holds area means, so there the analysed height is averaged with the run's own weights before the comparison (with point values, an ne4 IC averaged from ne30 is off by a 17 m standard deviation, against 3 m averaged).
 
 ### Inputs
 
@@ -52,7 +52,9 @@ The check covers completeness, finite values and ranges, non-negative moisture a
 
 `--atm`, `--sfc` and `--ab` name files directly instead. Use model levels when you can. With pressure-level input, levels that are underground at neighbouring source points leak into the horizontal interpolation near steep terrain, and the source column is already tens of meters off its own analysed 500 hPa height over the big mountain ranges before any adjustment.
 
-The target grid comes from a topography file with `lat_d`, `lon_d` and `PHIS_d`, and the output columns follow its `ncol_d` order. The target levels come from a vertical grid file with `hyam`, `hybm`, `hyai`, `hybi` (and optionally `P0`), such as those in `files_vert/`.
+The target grid comes from a topography file with `lat_d`, `lon_d` and `PHIS_d`, and the output columns follow its `ncol_d` order. Many E3SM topography files have `PHIS_d` but no `lat_d`, `lon_d`: then `--topo-coords` names a file with the same nodes in the same order, such as an existing IC on that grid, and its `lat`, `lon` (or `lat_d`, `lon_d`) are used.
+
+On a uniform cubed sphere the np4 nodes sit in different places depending on HOMME's `cubed_sphere_map`: 0 (equiangular within an element), which EAMxx uses for np4 grids, or 2 (element-local), which it uses for pg2 grids. The element corners are shared, but other nodes are up to 0.46 degrees apart on ne4, 0.13 on ne8 and 0.01 on ne30. Coordinate files exist for both, so an IC made on one set of nodes and run on the other is off by that much. `--cubed-sphere-map 0` or `2` moves the nodes, whichever map they are on, to that map's exact positions, keeping the column order. The target levels come from a vertical grid file with `hyam`, `hybm`, `hyai`, `hybi` (and optionally `P0`), such as those in `files_vert/`.
 
 ### EAM output
 

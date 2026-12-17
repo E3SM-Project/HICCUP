@@ -2,31 +2,43 @@
 Sampled validation of an IC file: completeness, finite values, ranges,
 positivity, saturation, agreement with the topography file, and hydrostatic
 consistency (500 hPa height recomputed from ps, T, qv and PHIS_d against the
-analysed 500 hPa height of the source).
+analysed 500 hPa height of the source, averaged like the IC where an IC to IC
+run averaged onto a coarser grid).
 """
 import json
+import os
 
 import netCDF4 as nc
 import numpy as np
 
-from hiccup import horiz
+from hiccup import horiz, unstructured
 from hiccup.constants import G, RD, ZVIR, qsat_liq
+from hiccup.grid import TargetGrid
 from hiccup.sources.common import check_grid, time_index
+from hiccup.sources.ic import ICColumns
 from hiccup.targets import get_target
 from hiccup.writer import ColumnWriter
 
 
+PAIRS = 8_000_000      # (target, source) pairs averaged at a time
+
+
 # --------------------------------------------------------------------------------------------------
 # Hydrostatic check
-def z500_error(d, pi, ref_pl, hour, date=None):
-    """Recomputed minus analysed 500 hPa height [m] at the sampled columns.
-    ref_pl: pressure-level file with ERA5 z (geopotential) or MERRA-2 H (height)."""
+def recomputed_z500(d, pi):
+    """500 hPa height [m] of the sampled columns, from ps, T, qv and phis."""
     Tv = d['t'] * (1 + ZVIR * d['qv'])
     phi_i = np.empty(pi.shape)
     phi_i[:, -1] = d['phis']
     for k in range(Tv.shape[1] - 1, -1, -1):
         phi_i[:, k] = phi_i[:, k + 1] + RD * Tv[:, k] * np.log(pi[:, k + 1] / pi[:, k])
-    z500 = np.array([np.interp(np.log(5e4), np.log(pi[c]), phi_i[c]) for c in range(pi.shape[0])]) / G
+    lnp = np.log(pi)
+    return np.array([np.interp(np.log(5e4), lnp[c], phi_i[c]) for c in range(pi.shape[0])]) / G
+
+
+def analysed_z500(ref_pl, lat, lon, hour, date=None):
+    """Analysed 500 hPa height [m], bilinear at lat, lon [deg]. ref_pl:
+    pressure-level file with ERA5 z (geopotential) or MERRA-2 H (height)."""
     with nc.Dataset(ref_pl) as e:
         levname = 'pressure_level' if 'pressure_level' in e.variables else 'lev'
         latname = 'latitude' if 'latitude' in e.variables else 'lat'
@@ -38,13 +50,38 @@ def z500_error(d, pi, ref_pl, hour, date=None):
         if zname == 'z':
             zf /= G                                       # geopotential -> height
         elat, elon = check_grid(e[latname][:].data, e[lonname][:].data)
-    jj, ii, wy, wx = horiz.horiz_stencil(d['lat'], d['lon'], float(elat[0]), float(elat[1] - elat[0]),
+    jj, ii, wy, wx = horiz.horiz_stencil(lat, lon, float(elat[0]), float(elat[1] - elat[0]),
                                          elat.size, float(elon[0]), float(elon[1] - elon[0]),
                                          elon.size, False)
-    ze = np.empty((pi.shape[0], 1))
+    ze = np.empty((lat.size, 1))
     horiz.interp_scalar(np.ascontiguousarray(zf[:, :, None].astype(np.float32)), jj, ii, wy, wx,
                         False, ze)
-    return z500 - ze[:, 0]
+    return ze[:, 0]
+
+
+def averaged_z500(cfg, lat, lon, ze):
+    """Analysed 500 hPa height as an IC to IC run would have remapped it. Where
+    the run took a Gaussian average of the source columns (a target coarser
+    than the source), the IC holds an area mean, and a point value of the
+    analysis differs from it by the detail that was averaged out (tens of m on
+    ne4). There the analysis is taken at the source columns and averaged with
+    the run's own weights. Other columns keep the point value ze. Returns
+    (z500, number of averaged columns)."""
+    ic = ICColumns(cfg['atm'], cfg.get('src_topo'))
+    slat, slon = ic.coords()
+    ic.close()
+    grid = TargetGrid(cfg)
+    tlat, tlon = grid.coords()
+    grid.close()
+    r = unstructured.Remap(slat, slon, tlat, tlon)
+    h_s, h_t = r.spacing(unstructured.to_xyz(lat, lon))
+    k = np.flatnonzero(h_t > unstructured.COARSE_RATIO * h_s)
+    ze = ze.copy()
+    for a, b, ptr, col, w, _ in r.blocks(lat[k], lon[k], PAIRS):
+        src, inv = np.unique(col, return_inverse=True)
+        z = analysed_z500(cfg['ref'], slat[src], slon[src], cfg['hour'], cfg['date'])
+        ze[k[a:b]] = np.add.reduceat(w * z[inv], ptr[:-1])
+    return ze, k.size
 
 
 # --------------------------------------------------------------------------------------------------
@@ -119,9 +156,9 @@ def run_check(out, nsample=20000, ref_pl=None):
     ok &= ss == 0
 
     # topography consistency with the topography file
-    with nc.Dataset(cfg['topo']) as t:
-        phis_t = np.asarray(t['PHIS_d'][idx], np.float64)
-        lat_t = np.asarray(t['lat_d'][idx], np.float64)
+    grid = TargetGrid(cfg)
+    phis_t, lat_t = grid.phis(idx), grid.coords(idx)[0]
+    grid.close()
     dphis, dlat = np.abs(d['phis'] - phis_t).max(), np.abs(d['lat'] - lat_t).max()
     lines.append(f'  max |phis - PHIS_d| {dphis:.3g}, max |lat - lat_d| {dlat:.3g}')
     ok &= dphis == 0 and dlat == 0
@@ -133,7 +170,18 @@ def run_check(out, nsample=20000, ref_pl=None):
         lines.append('  z500: skipped (no pressure-level reference file)')
     else:
         with np.errstate(divide='ignore', invalid='ignore'):   # bad columns fail above
-            dz = z500_error(d, pi, ref_pl, cfg['hour'], cfg['date'])
+            ze = analysed_z500(ref_pl, d['lat'], d['lon'], cfg['hour'], cfg['date'])
+            if cfg['horiz'] == 'kdtree':
+                missing = [f for f in (cfg['atm'], cfg.get('src_topo'))
+                           if f and not os.path.isfile(f)]
+                if missing:
+                    lines.append(f'  z500: {missing[0]} is gone, so the analysis is not averaged '
+                                 'like the IC')
+                else:
+                    ze, nave = averaged_z500({**cfg, 'ref': ref_pl}, d['lat'], d['lon'], ze)
+                    if nave:
+                        lines.append(f'  z500: analysis averaged like the IC in {nave} columns')
+            dz = recomputed_z500(d, pi) - ze
         eligible = pi[:, -1] > 7.0e4
         valid = eligible & np.isfinite(dz)
         nbad = int((eligible & ~valid).sum())

@@ -1,6 +1,11 @@
 # Changelog
 
-## 2.0.0
+## Unreleased
+
+- **`--topo-coords FILE`** takes the target node coordinates from another file with the same nodes in the same order, such as an IC on that grid. Many E3SM topography files, including the EAMxx defaults for ne4 and ne30, have `PHIS_d` but no `lat_d`, `lon_d`. `--src-topo` no longer needs coordinates either when the source IC has its own.
+- **`--cubed-sphere-map {0,2}`** puts the nodes of a uniform np4 grid where HOMME's `cubed_sphere_map` 0 (EAMxx np4 grids) or 2 (pg2 grids) has them. The two differ by up to 0.46 degrees on ne4. Each node is moved on its own, in the column order given, so chunks and tasks give the same answer.
+- **z500 check after averaging.** Where an IC to IC run averaged onto a coarser grid, the check compares with the analysed 500 hPa height averaged by the same weights, not with point values. An ne4 IC averaged from ne30 failed the old comparison (std 17 m) and passes the new one (3 m).
+
 
 HICCUP 2.0 is a rewrite. It makes the same kind of file as 1.x, an E3SM atmosphere IC from reanalysis plus an SST and sea-ice file for the data ocean, but it shares no code with 1.x. It is built around Ben Hillman's [eamxx-reanalysis-ic](https://github.com/brhillman/eamxx-reanalysis-ic), whose numerical kernels it uses as they stand. HICCUP 1.x stays available at tag `v1.1.0` and on branch `maint/v1`.
 

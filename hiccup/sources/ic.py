@@ -174,9 +174,14 @@ class ICColumns:
             raise ValueError(f'{name}: non-finite or fill values in columns {c0}:{c1}')
         return a
 
+    def _topo_has_coords(self):
+        """Whether --src-topo has lat_d, lon_d (not every topography file does)."""
+        return (self.topo is not None and 'lat_d' in self.topo.variables
+                and 'lon_d' in self.topo.variables)
+
     def topo_lat_lon(self, c0, c1):
-        """Coordinates of the --src-topo columns, if one was given."""
-        if self.topo is None:
+        """Coordinates of the --src-topo columns, if it was given and has them."""
+        if self.topo is None or not self._topo_has_coords():
             return None, None
         return (np.asarray(self.topo['lat_d'][c0:c1], np.float64),
                 np.asarray(self.topo['lon_d'][c0:c1], np.float64))
@@ -191,7 +196,7 @@ class ICColumns:
     def has_coords(self):
         """Whether the IC or --src-topo gives the source columns' lat, lon."""
         v = self.ds.variables
-        return (self.topo is not None or ('lat' in v and 'lon' in v)
+        return (self._topo_has_coords() or ('lat' in v and 'lon' in v)
                 or ('lat_d' in v and 'lon_d' in v))
 
     def coords(self):
