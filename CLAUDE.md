@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-**HICCUP 2.0** (Hindcast Initial Condition Creation Utility/Processor) makes E3SM atmosphere initial conditions (EAMxx or EAM) from reanalysis (ERA5, IFS, MERRA-2) or an existing IC in one pass over blocks of columns: horizontal interpolation from the regular lat-lon source grid (or, for an IC on another np4 grid, a KD-tree local linear fit or Gaussian average), the standardized surface adjustment (`surface-adjust v1`), vertical remap, state adjustment, and a direct write into one CDF5 file. It is built on Ben Hillman's eamxx-reanalysis-ic. HICCUP 1.x lives at tag `v1.1.0` and branch `maint/v1`.
+**HICCUP 2.0** (Hindcast Initial Condition Creation Utility/Processor) makes E3SM atmosphere initial conditions (EAMxx or EAM) from reanalysis (ERA5, IFS, MERRA-2) or an existing IC in one pass over blocks of columns: horizontal interpolation from the regular lat-lon source grid (or, for an IC on another np4 grid, a KD-tree local linear fit or Gaussian average), the standardized surface adjustment (`surface-adjust v2`), vertical remap, state adjustment, and a direct write into one CDF5 file. It is built on Ben Hillman's eamxx-reanalysis-ic. HICCUP 1.x lives at tag `v1.1.0` and branch `maint/v1`.
 
 ## Directory Structure
 
@@ -15,7 +15,7 @@ hiccup/
                   #   ic.py reads an existing IC chunk by chunk, or the columns a block needs
   horiz.py        # stencils, scalar/tracer/wind interpolation from lat-lon grids (numba)
   unstructured.py # IC to IC: KD-tree weights (scipy) and apply kernels (numba)
-  surface.py      # surface-adjust v1: numba helpers + adjust_columns public API
+  surface.py      # surface-adjust v2: numba helpers + adjust_columns public API
   column.py       # column_kernel: surface adjust, vertical remap, state adjustment
   targets.py      # output names/units/layout per target model (EAMxx, EAM)
   writer.py       # lock-free CDF5 column writer, chunk_done flags

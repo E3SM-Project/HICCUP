@@ -9,12 +9,14 @@ import netCDF4 as nc
 import numpy as np
 import pytest
 
+from hiccup.constants import G
+
 from hiccup import unstructured
 from hiccup.ic import make_config, make_ic
 from hiccup.sources.ic import ICCache, ICColumns
 
 from synthetic import make_era5_ml, np4_grid
-from test_ic import DATE, HOUR, VERT, config, quiet
+from test_ic import DATE, HOUR, VERT, config, quiet, unreadable_by_eamxx
 from test_targets_ic_source import L128
 
 CORE = ('T_mid', 'U', 'V', 'qv', 'qc', 'qi', 'o3_volume_mix_ratio')
@@ -23,7 +25,7 @@ CORE = ('T_mid', 'U', 'V', 'qv', 'qc', 'qi', 'o3_volume_mix_ratio')
 def np4_topo(path, ne):
     """Topography file on an ne x ne np4 grid, with the surface of test_ic.make_topo."""
     lat, lon = np4_grid(ne)
-    phis = 9.80616 * np.clip(2500 * np.exp(-((lat - 35) ** 2 + (lon - 85) ** 2) / 80.0)
+    phis = G * np.clip(2500 * np.exp(-((lat - 35) ** 2 + (lon - 85) ** 2) / 80.0)
                              + 800 * np.sin(np.deg2rad(3 * lon)) ** 2, 0, None)
     with nc.Dataset(path, 'w') as t:
         t.createDimension('ncol_d', lat.size)
@@ -184,6 +186,7 @@ def test_remap_passes_check_and_carries_extras(grids, tmp_path, ne):
     logs = []
     assert make_ic(out, remap_config(grids, ne), task=0, ntasks=1, log=logs.append) == 0
     assert any('KD-tree over 3458 source columns' in s for s in logs)
+    assert unreadable_by_eamxx(out) == []        # carried extras included
     with nc.Dataset(out) as o, nc.Dataset(grids[f'era5_{ne}']) as e, nc.Dataset(grids[ne]) as t:
         assert nc.chartostring(o['check_status'][:]) == 'passed'
         assert len(o.dimensions['ncol']) == len(t.dimensions['ncol_d'])

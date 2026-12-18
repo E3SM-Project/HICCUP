@@ -22,6 +22,7 @@ import numpy as np
 from hiccup import __version__
 from hiccup.check import run_check
 from hiccup import unstructured
+from hiccup.grid import MAPS, TargetGrid, off_nodes, same_nodes_other_map
 from hiccup.pipeline import (load_source, process_chunk, process_ic_columns, process_ic_remap,
                              target_vert)
 from hiccup.sources.ic import ICCache, ICColumns
@@ -31,7 +32,8 @@ from hiccup.writer import ColumnWriter, create_cdf5
 
 # settings that define the IC: a rerun must use the same values
 CONFIG_KEYS = ['target', 'source', 'atm', 'sfc', 'ab', 'topo', 'vert', 'date', 'hour', 'horiz',
-               'wind_tf_depth', 'snow_to_ice', 'chunk', 'src_topo']
+               'wind_tf_depth', 'snow_to_ice', 'chunk', 'src_topo', 'topo_coords',
+               'cubed_sphere_map']
 HYBRID_SOURCES = ['era5-ml', 'ifs-ml', 'merra2-ml', 'ic']
 MODEL_NAME = {'eamxx': 'EAMxx', 'eam': 'EAM'}
 STATUS_LEN = 16
@@ -64,7 +66,8 @@ def git_rev():
 
 def make_config(target='eamxx', source=None, atm=None, sfc=None, ab=None, topo=None, vert=None,
                 date=None, hour=None, horiz=None, wind_tf_depth=15000.0, snow_to_ice=True,
-                chunk=1_000_000, ref=None, src_topo=None):
+                chunk=1_000_000, ref=None, src_topo=None, topo_coords=None,
+                cubed_sphere_map=None):
     """Run configuration with absolute paths, as stored in the output file.
     vert 'same' keeps the source's hybrid levels; horiz 'none' takes the
     source columns as they are (an IC on the target grid), 'kdtree' remaps an
@@ -79,6 +82,10 @@ def make_config(target='eamxx', source=None, atm=None, sfc=None, ab=None, topo=N
                snow_to_ice=bool(snow_to_ice) and source != 'ic', chunk=int(chunk), ref=path(ref))
     if src_topo:
         cfg['src_topo'] = path(src_topo)
+    if topo_coords:
+        cfg['topo_coords'] = path(topo_coords)
+    if cubed_sphere_map is not None:
+        cfg['cubed_sphere_map'] = int(cubed_sphere_map)
     validate_config(cfg)
     return cfg
 
@@ -103,6 +110,8 @@ def validate_config(cfg):
                          f'({", ".join(HYBRID_SOURCES)})')
     if cfg.get('src_topo') and src != 'ic':
         raise ValueError('--src-topo is for --source ic')
+    if cfg.get('cubed_sphere_map') not in (None, *MAPS):
+        raise ValueError(f'cubed_sphere_map {cfg["cubed_sphere_map"]}: use 0 or 2')
 
 
 def open_ic(cfg):
@@ -151,6 +160,12 @@ def read_config(out):
         return json.loads(o.hiccup_config), getattr(o, 'hiccup_run_id', '')
 
 
+def stored_method(out):
+    """The surface adjustment method an output file was made with."""
+    with nc.Dataset(out) as o:
+        return getattr(o, 'surface_adjust_method', None)
+
+
 def chunk_ranges(ncol, chunk):
     return [(c, min(c + chunk, ncol)) for c in range(0, ncol, chunk)]
 
@@ -178,8 +193,9 @@ def create_output(out, cfg, run_id='', stripe=STRIPE_COUNT, log=print):
     under a temporary name and renamed, so other tasks never see a partial
     header."""
     target = get_target(cfg['target'], cfg['snow_to_ice'])
-    with nc.Dataset(cfg['topo']) as t:
-        ncol = len(t.dimensions['ncol_d'])
+    grid = TargetGrid(cfg, log)         # refuses a grid without usable coordinates
+    ncol = grid.ncol
+    grid.close()
     vert = target_vert(cfg)
     nlev = vert['hyam'].size
     coords = {k: vert[k] for k in ['hyam', 'hybm', 'hyai', 'hybi', 'lev', 'ilev']}
@@ -209,7 +225,7 @@ def create_output(out, cfg, run_id='', stripe=STRIPE_COUNT, log=print):
     nchunk = len(chunk_ranges(ncol, cfg['chunk']))
     created = datetime.datetime.now().isoformat(timespec='seconds')
     inputs = [f for f in (cfg['atm'], cfg['sfc'], cfg['ab'], cfg['topo'], cfg['vert'],
-                          cfg.get('src_topo')) if f and f != 'same']
+                          cfg.get('src_topo'), cfg.get('topo_coords')) if f and f != 'same']
 
     dims = [('time', 0), ('ncol', ncol), ('lev', nlev), ('ilev', nlev + 1), ('nchunk', nchunk),
             ('status_len', STATUS_LEN), ('report_len', REPORT_LEN)]
@@ -236,7 +252,8 @@ def create_output(out, cfg, run_id='', stripe=STRIPE_COUNT, log=print):
         calendar='noleap')
     var('date', 'i4', ('time',), '1', 'current date (YYYYMMDD)')
     var('datesec', 'i4', ('time',), 's', 'current seconds of current date')
-    var('chunk_done', 'i1', ('nchunk',), '1',
+    # i4, not i1: EAMxx refuses a file that holds any byte variable
+    var('chunk_done', 'i4', ('nchunk',), '1',
         'restart flag: 1 once the chunk of columns is written', chunk_size=np.int64(cfg['chunk']))
     var('check_status', 'S1', ('status_len',), '1',
         'result of hiccup check: pending, passed, failed')
@@ -297,7 +314,7 @@ def slurm_task():
 def check_not_input(out, cfg):
     """Refuse an output path that is one of the inputs, which --force (or
     the .partial file) would otherwise delete."""
-    keys = ('atm', 'sfc', 'ab', 'topo', 'vert', 'src_topo', 'ref')
+    keys = ('atm', 'sfc', 'ab', 'topo', 'vert', 'src_topo', 'topo_coords', 'ref')
     real = (os.path.realpath(out), os.path.realpath(out + '.partial'))
     for k in keys:
         f = cfg.get(k)
@@ -332,6 +349,10 @@ def prepare(out, cfg, task, ntasks, force, run_id, wait, log, stripe=STRIPE_COUN
                 if diff:
                     raise ValueError(f'{out} was made with different settings ({", ".join(diff)}); '
                                      'use the same arguments to resume, or --force to start over')
+                method = stored_method(out)
+                if method != SURFACE_ADJUST_METHOD:
+                    raise ValueError(f'{out} was made with {method}, this version has '
+                                     f'{SURFACE_ADJUST_METHOD}: use --force to start over')
                 return stored
         if time.time() - t0 > wait:
             raise TimeoutError(f'task {task}: no output file from task 0 after {wait:.0f} s')
@@ -446,7 +467,7 @@ def split_groups(fps, colb, buffer_gb, overflow=READ_OVERFLOW):
     return groups
 
 
-def remap_groups(ic, remap, topo, todo, pairs, buffer_gb, task, log, gap_mb=READ_GAP_MB):
+def remap_groups(ic, remap, grid, todo, pairs, buffer_gb, task, log, gap_mb=READ_GAP_MB):
     """IC to IC: yield (i, (c0, c1), reader, budget) for the chunks todo, in
     groups whose source columns fit in buffer_gb (split_groups). For each
     group the source columns all its chunks draw on are read once
@@ -456,8 +477,7 @@ def remap_groups(ic, remap, topo, todo, pairs, buffer_gb, task, log, gap_mb=READ
     t0 = time.time()
     fps = []
     for i, (c0, c1) in todo:
-        lat = np.asarray(topo['lat_d'][c0:c1], np.float64)
-        lon = np.asarray(topo['lon_d'][c0:c1], np.float64)
+        lat, lon = grid.coords(slice(c0, c1))
         fps.append(remap.footprint(lat, lon, pairs))
     colb = ICCache.column_bytes(ic)
     groups = split_groups(fps, colb, buffer_gb)
@@ -510,7 +530,7 @@ def run_chunks(out, cfg, task, ntasks, log, buffer_gb=READ_BUFFER_GB, gap_mb=REA
     weights = None
     if kd:
         ic = open_ic(cfg)
-        remap, tlat, tlon = build_remap(ic, cfg['topo'], task, log)
+        remap, tlat, tlon = build_remap(ic, cfg, task, log)
         t1 = time.time()
         weights = chunk_weights(remap, tlat, tlon, chunks)
         del tlat, tlon
@@ -536,12 +556,12 @@ def run_chunks(out, cfg, task, ntasks, log, buffer_gb=READ_BUFFER_GB, gap_mb=REA
                           cfg['snow_to_ice'], log, cfg['date'])
         what = 'source loaded'
     vert = target_vert(cfg)
-    topo = nc.Dataset(cfg['topo'])
+    grid = TargetGrid(cfg)
     log(f'task {task}: {what} in {time.time() - t0:.0f} s, rss {rss_gb():.1f} GB')
     cw = ChunkWriter(w)
     prev = None
     if remap is not None:
-        items = remap_groups(ic, remap, topo, todo, PAIRS_PER_COLUMN * cfg['chunk'], buffer_gb,
+        items = remap_groups(ic, remap, grid, todo, PAIRS_PER_COLUMN * cfg['chunk'], buffer_gb,
                              task, log, gap_mb)
     else:
         items = ((i, c, None, None) for i, c in todo)
@@ -549,8 +569,8 @@ def run_chunks(out, cfg, task, ntasks, log, buffer_gb=READ_BUFFER_GB, gap_mb=REA
         for i, (c0, c1), reader, budget in items:
             t1 = time.time()
             # missing (masked) values become NaN, so the finite test below catches them
-            lat, lon, phis = (np.ma.filled(np.ma.asarray(topo[k][c0:c1], np.float64), np.nan)
-                              for k in ('lat_d', 'lon_d', 'PHIS_d'))
+            lat, lon = grid.coords(slice(c0, c1))
+            phis = grid.phis(slice(c0, c1))
             if not (np.isfinite(lat).all() and np.isfinite(lon).all() and np.isfinite(phis).all()):
                 raise ValueError(f'non-finite topography/coordinates in columns {c0}:{c1}')
             if ic is None:
@@ -590,7 +610,7 @@ def run_chunks(out, cfg, task, ntasks, log, buffer_gb=READ_BUFFER_GB, gap_mb=REA
         try:
             cw.wait()
         finally:
-            topo.close()
+            grid.close()
             w.close()
             if ic is not None:
                 ic.close()
@@ -598,17 +618,20 @@ def run_chunks(out, cfg, task, ntasks, log, buffer_gb=READ_BUFFER_GB, gap_mb=REA
     return len(todo)
 
 
-def build_remap(ic, topo, task, log):
+def build_remap(ic, cfg, task, log):
     """KD-trees over the IC's columns and the target grid, with the time
     and memory they took in the log (the tree is the part of an IC to IC run
     that grows with the source)."""
     t0 = time.time()
     slat, slon = ic.coords()
-    with nc.Dataset(topo) as t:
-        tlat = np.asarray(t['lat_d'][:], np.float64)
-        tlon = np.asarray(t['lon_d'][:], np.float64)
+    grid = TargetGrid(cfg)
+    tlat, tlon = grid.coords()
+    grid.close()
+    if not (np.isfinite(tlat).all() and np.isfinite(tlon).all()):
+        raise ValueError('non-finite topography/coordinates')
     t1 = time.time()
     remap = unstructured.Remap(slat, slon, tlat, tlon)
+    remap.tree                          # built here, so the log times it
     del slat, slon
     log(f'task {task}: KD-tree over {remap.nsrc} source columns: coordinates read in '
         f'{t1 - t0:.0f} s, trees built in {time.time() - t1:.0f} s, rss {rss_gb():.1f} GB')
@@ -619,23 +642,37 @@ def same_columns(ic, c0, c1, lat, lon, tol=1.0e-4):
     """With --horiz none the source columns must be the target columns: compare
     the IC's own coordinates, where it has them, and those of --src-topo, if
     given, with lat_d, lon_d. tol [deg] allows for coordinates stored in
-    float32. Longitudes at the poles may differ. Returns the source's own
-    lat, lon (the IC's, else those of --src-topo, else None), whose
-    longitudes define the east/north basis of its winds."""
-    basis = None
+    float32. Longitudes at the poles may differ. --src-topo may also have
+    the same nodes under another cubed_sphere_map (an IC made from it with
+    --cubed-sphere-map), but only when the IC has coordinates of its own and
+    they match the target: without them nothing shows the columns were moved.
+    Returns the source's own lat, lon (the IC's, else those of --src-topo,
+    else None), whose longitudes define the east/north basis of its winds."""
+    basis, ic_matched = None, False
     for what, (slat, slon) in (('the IC', ic.lat_lon(c0, c1)),
                                ('--src-topo', ic.topo_lat_lon(c0, c1))):
         if slat is None:
             continue
         if basis is None:
             basis = (slat, slon)
-        dlon = np.abs((slon - lon + 180.0) % 360.0 - 180.0)
-        bad = (np.abs(slat - lat) > tol) | ((dlon > tol) & (np.abs(lat) < 90.0 - tol))
-        if bad.any():
-            k = int(np.argmax(bad))
-            raise ValueError(f'--horiz none: column {c0 + k} of {what} is at ({slat[k]:.6f}, '
-                             f'{slon[k]:.6f}), the target at ({lat[k]:.6f}, {lon[k]:.6f}); '
-                             f'{what} is not on the --topo grid')
+        bad = off_nodes(slat, slon, lat, lon, tol)
+        if not bad.any():
+            ic_matched = ic_matched or what == 'the IC'
+            continue
+        other = same_nodes_other_map(slat, slon, lat, lon, ic.ncol)
+        if what == '--src-topo' and other and ic_matched:
+            continue        # the same nodes under another cubed_sphere_map
+        hint = ''
+        if other and what == 'the IC':
+            hint = (': its nodes are the same under another cubed_sphere_map, so give '
+                    '--cubed-sphere-map for the map it is on, or use --horiz kdtree')
+        elif other:
+            hint = (': its nodes are the same under another cubed_sphere_map, and the IC has '
+                    'no lat, lon of its own to show its columns were moved there')
+        k = int(np.argmax(bad))
+        raise ValueError(f'--horiz none: column {c0 + k} of {what} is at ({slat[k]:.6f}, '
+                         f'{slon[k]:.6f}), the target at ({lat[k]:.6f}, {lon[k]:.6f}); '
+                         f'{what} is not on the --topo grid{hint}')
     return basis
 
 

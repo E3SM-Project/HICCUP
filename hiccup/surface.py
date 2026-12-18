@@ -1,5 +1,5 @@
 """
-Standardized surface adjustment: surface-adjust v1.
+Standardized surface adjustment: surface-adjust v2.
 
 Moves a source column, already interpolated to a target node, onto the model
 surface geopotential (PHIS_d of the topography file). Six steps, per column:
@@ -25,7 +25,8 @@ surface geopotential (PHIS_d of the topography file). Six steps, per column:
      plain pressure matching.
 
 Any change to these steps must bump SURFACE_ADJUST_METHOD, which every output
-file records, and update the stored answers in tests/test_surface.py.
+file records, and update the stored answers in tests/test_surface.py. v2 is v1
+with E3SM's shared constants (G, RD, RV of hiccup.constants).
 
 The numba helpers below are what column.column_kernel calls. adjust_columns and
 adjust_column apply steps 1 to 5 to plain numpy arrays, for scripts that have a
@@ -38,7 +39,7 @@ from numba import njit, prange
 
 from hiccup.constants import G, GAMMA_STD, P0_DEFAULT, RD, T_WARM_CAP, ZVIR
 
-SURFACE_ADJUST_METHOD = 'surface-adjust v1'
+SURFACE_ADJUST_METHOD = 'surface-adjust v2'
 
 
 # --------------------------------------------------------------------------------------------------

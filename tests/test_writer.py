@@ -19,7 +19,7 @@ VARS = [('T', 'f4', ('time', 'ncol', 'lev'), dict(units='K', long_name='temperat
         ('hyai', 'f8', ('ilev',), {}),
         ('P0', 'f8', (), dict(units='Pa')),
         ('date', 'i4', ('time',), dict(units='1')),
-        ('chunk_done', 'i1', ('nchunk',), dict(chunk_size=np.int64(400))),
+        ('chunk_done', 'i4', ('nchunk',), dict(chunk_size=np.int64(400))),
         ('status', 'S1', ('slen',), dict(units='1'))]
 GATTS = dict(title='test file', empty='', depth=15000.0, flag=1, config='{"a": 1}')
 
@@ -107,3 +107,16 @@ def test_failed_background_write_leaves_flag_unset(tmp_path):
         pass
     assert w.read_flags('chunk_done') == [1, 0, 0]
     w.close()
+
+
+def test_byte_flags_of_older_files(tmp_path):
+    """Files from HICCUP 2.0.0 have chunk_done as bytes; they still resume."""
+    path = str(tmp_path / 'old.nc')
+    create_cdf5(path, DIMS, [('chunk_done', 'i1', ('nchunk',), {}) if v[0] == 'chunk_done'
+                             else v for v in VARS], GATTS, numrecs=1)
+    w = ColumnWriter(path)
+    w.set_flag('chunk_done', 2)
+    assert w.read_flags('chunk_done') == [0, 0, 1]
+    w.close()
+    with nc.Dataset(path) as o:
+        assert o['chunk_done'].dtype == np.int8 and list(o['chunk_done'][:]) == [0, 0, 1]

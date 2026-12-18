@@ -139,12 +139,21 @@ class Remap:
         self.nsrc = self.sxyz.shape[0]
         if self.nsrc < 3:
             raise ValueError('an unstructured source needs at least 3 columns')
-        self.tree = cKDTree(self.sxyz, copy_data=False, balanced_tree=False, compact_nodes=False)
+        self._tree = None
         self.kfit = min(K_FIT, self.nsrc)
         ntgt = np.asarray(tgt_lat).size
         tlat, tlon = np.asarray(tgt_lat), np.asarray(tgt_lon)
         self.spc = [self._spacing_tree(lambda a, b: self.sxyz[a:b], self.nsrc),
                     self._spacing_tree(lambda a, b: to_xyz(tlat[a:b], tlon[a:b]), ntgt)]
+
+    @property
+    def tree(self):
+        """KD-tree over every source node, built on first use (a check that
+        averages no column never needs it)."""
+        if self._tree is None:
+            self._tree = cKDTree(self.sxyz, copy_data=False, balanced_tree=False,
+                                 compact_nodes=False)
+        return self._tree
 
     @staticmethod
     def _stride(n):

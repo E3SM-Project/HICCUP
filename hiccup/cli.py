@@ -33,14 +33,15 @@ def cmd_ic(a, p):
     for opt in sources.needs(a.source):
         if not {'sfc': sfc, 'ab': ab}[opt]:
             p.error(f'--source {a.source} needs --{opt} (or a --src-dir that holds it)')
-    for f in [atm, sfc, ab, ref, a.topo, a.vert, a.src_topo]:
+    for f in [atm, sfc, ab, ref, a.topo, a.vert, a.src_topo, a.topo_coords]:
         if f and f != 'same' and not os.path.isfile(f):
             p.error(f'missing input: {f}')
     try:
         cfg = make_config(target=a.target, source=a.source, atm=atm, sfc=sfc, ab=ab, topo=a.topo,
                           vert=a.vert, date=a.date, hour=a.hour, horiz=a.horiz,
                           wind_tf_depth=a.wind_tf_depth, snow_to_ice=a.snow_to_ice, chunk=a.chunk,
-                          ref=ref, src_topo=a.src_topo)
+                          ref=ref, src_topo=a.src_topo, topo_coords=a.topo_coords,
+                          cubed_sphere_map=a.cubed_sphere_map)
     except ValueError as e:
         p.error(str(e))
     log = lambda s: print(s, flush=True)
@@ -125,8 +126,15 @@ def parser():
     i.add_argument('--atm', help='3D fields (netCDF); MERRA-2: the whole file; ic: the IC file')
     i.add_argument('--sfc', help='era5/ifs-ml: lnsp and z on level 1; era5-pl: sp and z')
     i.add_argument('--ab', help='era5/ifs-ml: half-level a [Pa] b (text, from GRIB pv)')
-    i.add_argument('--topo', required=True, help='topography file with lat_d, lon_d, PHIS_d '
-                   '(sets the target grid and column order)')
+    i.add_argument('--topo', required=True, help='topography file with PHIS_d and lat_d, lon_d '
+                   '(or see --topo-coords); sets the target grid and column order')
+    i.add_argument('--topo-coords', help='file with lat, lon (or lat_d, lon_d) of the --topo nodes '
+                   'in the same column order, such as an IC on that grid, for a topography file '
+                   'without lat_d, lon_d')
+    i.add_argument('--cubed-sphere-map', type=int, choices=[0, 2],
+                   help='put the nodes of a uniform np4 grid where HOMME\'s cubed_sphere_map 0 '
+                        '(EAMxx np4 grids) or 2 (pg2 grids) has them (default: the coordinates '
+                        'as given)')
     i.add_argument('--vert', required=True, help='vertical grid file (hyam, hybm, hyai, hybi, P0), '
                    'or "same" to keep the source\'s hybrid levels')
     i.add_argument('--src-topo', help='ic: topography file (PHIS_d) the source IC was made for; '

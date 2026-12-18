@@ -7,7 +7,7 @@ import os
 import netCDF4 as nc
 import numpy as np
 
-G = 9.80616
+from hiccup.constants import G
 
 
 def hybrid_levels(nlev):
