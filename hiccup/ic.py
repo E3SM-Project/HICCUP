@@ -634,10 +634,11 @@ def same_columns(ic, c0, c1, lat, lon, tol=1.0e-4):
     given, with lat_d, lon_d. tol [deg] allows for coordinates stored in
     float32. Longitudes at the poles may differ. --src-topo may also have
     the same nodes under another cubed_sphere_map (an IC made from it with
-    --cubed-sphere-map); the IC's own must be the target's. Returns the source's own
-    lat, lon (the IC's, else those of --src-topo, else None), whose
-    longitudes define the east/north basis of its winds."""
-    basis = None
+    --cubed-sphere-map), but only when the IC has coordinates of its own and
+    they match the target: without them nothing shows the columns were moved.
+    Returns the source's own lat, lon (the IC's, else those of --src-topo,
+    else None), whose longitudes define the east/north basis of its winds."""
+    basis, ic_matched = None, False
     for what, (slat, slon) in (('the IC', ic.lat_lon(c0, c1)),
                                ('--src-topo', ic.topo_lat_lon(c0, c1))):
         if slat is None:
@@ -645,18 +646,23 @@ def same_columns(ic, c0, c1, lat, lon, tol=1.0e-4):
         if basis is None:
             basis = (slat, slon)
         bad = off_nodes(slat, slon, lat, lon, tol)
-        if bad.any() and what == '--src-topo' and same_nodes_other_map(slat, slon, lat, lon,
-                                                                         ic.ncol):
+        if not bad.any():
+            ic_matched = ic_matched or what == 'the IC'
+            continue
+        other = same_nodes_other_map(slat, slon, lat, lon, ic.ncol)
+        if what == '--src-topo' and other and ic_matched:
             continue        # the same nodes under another cubed_sphere_map
-        if bad.any():
-            k = int(np.argmax(bad))
+        hint = ''
+        if other and what == 'the IC':
             hint = (': its nodes are the same under another cubed_sphere_map, so give '
-                    '--cubed-sphere-map for the map it is on, or use --horiz kdtree'
-                    if what == 'the IC' and same_nodes_other_map(slat, slon, lat, lon, ic.ncol)
-                    else '')
-            raise ValueError(f'--horiz none: column {c0 + k} of {what} is at ({slat[k]:.6f}, '
-                             f'{slon[k]:.6f}), the target at ({lat[k]:.6f}, {lon[k]:.6f}); '
-                             f'{what} is not on the --topo grid{hint}')
+                    '--cubed-sphere-map for the map it is on, or use --horiz kdtree')
+        elif other:
+            hint = (': its nodes are the same under another cubed_sphere_map, and the IC has '
+                    'no lat, lon of its own to show its columns were moved there')
+        k = int(np.argmax(bad))
+        raise ValueError(f'--horiz none: column {c0 + k} of {what} is at ({slat[k]:.6f}, '
+                         f'{slon[k]:.6f}), the target at ({lat[k]:.6f}, {lon[k]:.6f}); '
+                         f'{what} is not on the --topo grid{hint}')
     return basis
 
 

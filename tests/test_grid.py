@@ -203,6 +203,21 @@ def test_src_topo_on_the_other_map_vertical_only(on_map0, tmp_path):
     with nc.Dataset(out) as a, nc.Dataset(on_map0) as b:
         np.testing.assert_array_equal(a['lat'][:], b['lat'][:])
         np.testing.assert_allclose(a['ps'][:], b['ps'][:], rtol=0, atol=1e-6)
+    # without lat, lon of its own the IC's columns are those of --src-topo, so
+    # a target on the other map would put them in other places
+    bare = str(tmp_path / 'bare.nc')
+    shutil.copy(on_map0, bare)
+    with nc.Dataset(bare, 'a') as t:
+        for name in ('lat', 'lon', 'lat_d', 'lon_d'):
+            if name in t.variables:
+                t.renameVariable(name, name + '_x')
+    cfg = make_config(source='ic', atm=bare, src_topo=NE30, topo=NE30, cubed_sphere_map=0,
+                      vert=L128, horiz='none', **PL)
+    with pytest.raises(ValueError, match='--src-topo is not on the --topo grid: its nodes are '
+                                         'the same under another cubed_sphere_map, and the IC '
+                                         'has no lat, lon'):
+        make_ic(str(tmp_path / 'x.nc'), cfg, task=0, ntasks=1, log=quiet)
+
 
 def _random_topo(tmp_path):
     from test_ic import make_topo
