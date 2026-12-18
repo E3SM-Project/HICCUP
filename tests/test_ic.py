@@ -26,6 +26,15 @@ VERT = os.path.join(ROOT, 'files_vert', 'L80_for_E3SMv3.nc')
 TEST_DATA = os.path.join(ROOT, 'test_data')
 DATE, HOUR = '2011-05-19', 18
 FIELDS = ['T_mid', 'U', 'V', 'qv', 'qc', 'qi', 'o3_volume_mix_ratio', 'ps', 'phis']
+# the types EAMxx's scorpio interface accepts; it refuses to open a file that
+# holds a variable of any other type, whether or not it reads it
+EAMXX_TYPES = {np.dtype('i4'), np.dtype('i8'), np.dtype('f4'), np.dtype('f8'), np.dtype('S1')}
+
+
+def unreadable_by_eamxx(path):
+    """Variables of path whose type EAMxx cannot open (empty if none)."""
+    with nc.Dataset(path) as o:
+        return [k for k, v in o.variables.items() if v.dtype not in EAMXX_TYPES]
 
 
 # --------------------------------------------------------------------------------------------------
@@ -81,6 +90,7 @@ def test_one_call_creates_fills_checks(inputs, tmp_path):
     out = str(tmp_path / 'ic.nc')
     assert make_ic(out, config(inputs), task=0, ntasks=1, log=quiet) == 0
     assert not os.path.exists(out + '.partial')
+    assert unreadable_by_eamxx(out) == []
     with nc.Dataset(out) as o:
         assert o.data_model == 'NETCDF3_64BIT_DATA'
         assert o.hiccup_version == __version__

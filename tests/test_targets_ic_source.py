@@ -13,7 +13,7 @@ from hiccup.ic import make_config, make_ic
 from hiccup.writer import ColumnWriter, create_cdf5
 
 from synthetic import make_era5_ml
-from test_ic import DATE, HOUR, ROOT, VERT, config, make_topo, quiet
+from test_ic import DATE, HOUR, ROOT, VERT, config, make_topo, quiet, unreadable_by_eamxx
 
 L128 = os.path.join(ROOT, 'files_vert', 'L128_for_E3SMv4_c20260820.nc')
 PAIRS = [('T_mid', 'T'), ('U', 'U'), ('V', 'V'), ('qv', 'Q'), ('qc', 'CLDLIQ'), ('qi', 'CLDICE')]
@@ -84,6 +84,7 @@ def test_level_first_columns_read_back(tmp_path):
 def test_eam_matches_eamxx(ics):
     with nc.Dataset(ics['eamxx']) as a, nc.Dataset(ics['eam']) as b:
         assert b['T'].dimensions == ('time', 'lev', 'ncol')
+        assert unreadable_by_eamxx(ics['eam']) == []
         assert nc.chartostring(b['check_status'][:]) == 'passed'
         for x, y in PAIRS:
             np.testing.assert_array_equal(a[x][0], b[y][0].T)

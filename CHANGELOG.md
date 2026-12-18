@@ -4,6 +4,8 @@
 
 - **`--topo-coords FILE`** takes the target node coordinates from another file with the same nodes in the same order, such as an IC on that grid. Many E3SM topography files, including the EAMxx defaults for ne4 and ne30, have `PHIS_d` but no `lat_d`, `lon_d`. `--src-topo` no longer needs coordinates either when the source IC has its own.
 - **`--cubed-sphere-map {0,2}`** puts the nodes of a uniform np4 grid where HOMME's `cubed_sphere_map` 0 (EAMxx np4 grids) or 2 (pg2 grids) has them. The two differ by up to 0.46 degrees on ne4. Each node is moved on its own, in the column order given, so chunks and tasks give the same answer.
+- **`chunk_done` is an int**, not a byte. EAMxx refuses to open a file that holds a byte variable, whether it reads it or not, so ICs from 2.0.0 stop EAMxx at initialization (`Variable data type not supported`, `varname: chunk_done`). Unfinished files from 2.0.0 still resume. A test checks that every variable of an output has a type EAMxx accepts.
+- An IC made with `--cubed-sphere-map` can be used again with the topography it was made from as `--src-topo`, whose nodes are on the other map. Any other mismatch is still refused, and an IC whose own nodes are on the other map from the target gets an error that says so.
 - **z500 check after averaging.** Where an IC to IC run averaged onto a coarser grid, the check compares with the analysed 500 hPa height averaged by the same weights, not with point values. An ne4 IC averaged from ne30 failed the old comparison (std 17 m) and passes the new one (3 m).
 
 

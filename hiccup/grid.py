@@ -109,6 +109,31 @@ def to_cubed_sphere_map(lat, lon, ne, csmap):
     return out_lat, out_lon, MAPS[int(np.argmax(votes))]
 
 
+def off_nodes(slat, slon, lat, lon, tol=MATCH_TOL):
+    """Where nodes slat, slon [deg] are not at lat, lon (beyond tol, with
+    longitudes free at the poles): a boolean mask."""
+    dlon = np.abs((slon - lon + 180.0) % 360.0 - 180.0)
+    return (np.abs(slat - lat) > tol) | ((dlon > tol) & (np.abs(lat) < 90.0 - tol))
+
+
+def same_nodes_other_map(slat, slon, lat, lon, ncol):
+    """Whether nodes slat, slon are nodes lat, lon, column by column, under
+    another cubed_sphere_map of a uniform np4 grid of ncol columns (as a
+    topography file is, next to an IC made from it with --cubed-sphere-map).
+    False for any other grid."""
+    ne = grid_ne(ncol)
+    if ne is None:
+        return False
+    for m in MAPS:
+        try:
+            mlat, mlon, _ = to_cubed_sphere_map(slat, slon, ne, m)
+        except ValueError:
+            return False
+        if not off_nodes(mlat, mlon, lat, lon).any():
+            return True
+    return False
+
+
 # --------------------------------------------------------------------------------------------------
 # Target grid
 def coord_names(ds, ncol=None):

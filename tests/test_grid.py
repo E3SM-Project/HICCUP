@@ -157,13 +157,52 @@ def test_cubed_sphere_map(era5_pl, tmp_path):
                 ntasks=1, log=quiet)
     # --horiz none onto the other map's nodes is refused: they are other columns
     cfg = make_config(source='ic', atm=out, topo=NE30, vert=VERT, horiz='none', **PL)
-    with pytest.raises(ValueError, match='not on the --topo grid'):
+    with pytest.raises(ValueError, match='not on the --topo grid: its nodes are the same under '
+                                         'another cubed_sphere_map'):
         make_ic(str(tmp_path / 'x.nc'), cfg, task=0, ntasks=1, log=quiet)
     with pytest.raises(ValueError, match='54 ne'):
         make_ic(str(tmp_path / 'y.nc'), make_config(topo=_random_topo(tmp_path),
                                                     cubed_sphere_map=0, **era5_pl['base']),
                 task=0, ntasks=1, log=quiet)
 
+
+
+@pytest.fixture(scope='module')
+def on_map0(era5_pl):
+    """An IC moved to cubed_sphere_map 0 from the test topography (map 2)."""
+    out = str(era5_pl['dir'] / 'map0.nc')
+    cfg = make_config(topo=NE30, cubed_sphere_map=0, **era5_pl['base'])
+    assert make_ic(out, cfg, task=0, ntasks=1, log=quiet) == 0
+    return out
+
+
+def test_src_topo_on_the_other_map_kdtree(on_map0, tmp_path):
+    """The topography the IC was made from is accepted as --src-topo, though
+    its nodes are on the other map; the IC's own nodes are the source grid."""
+    ne4 = np4_topo(str(tmp_path / 'ne4.nc'), 4)
+    cfg = make_config(source='ic', atm=on_map0, src_topo=NE30, topo=ne4, vert=VERT, **PL)
+    assert make_ic(str(tmp_path / 'ne4_ic.nc'), cfg, task=0, ntasks=1, log=quiet) == 0
+    # any other displacement of the nodes is still refused
+    moved = str(tmp_path / 'moved.nc')
+    shutil.copy(NE30, moved)
+    with nc.Dataset(moved, 'a') as t:
+        t['lat_d'][10] = t['lat_d'][10] + 0.01
+    cfg = make_config(source='ic', atm=on_map0, src_topo=moved, topo=ne4, vert=VERT, **PL)
+    with pytest.raises(ValueError, match="not the IC's grid"):
+        make_ic(str(tmp_path / 'x.nc'), cfg, task=0, ntasks=1, log=quiet)
+
+
+def test_src_topo_on_the_other_map_vertical_only(on_map0, tmp_path):
+    """An IC on map 0 put on new levels, with its map 2 topography as
+    --src-topo and as --topo moved to map 0: the columns are the same."""
+    from test_targets_ic_source import L128
+    out = str(tmp_path / 'l128.nc')
+    cfg = make_config(source='ic', atm=on_map0, src_topo=NE30, topo=NE30, cubed_sphere_map=0,
+                      vert=L128, horiz='none', **PL)
+    assert make_ic(out, cfg, task=0, ntasks=1, log=quiet) == 0
+    with nc.Dataset(out) as a, nc.Dataset(on_map0) as b:
+        np.testing.assert_array_equal(a['lat'][:], b['lat'][:])
+        np.testing.assert_allclose(a['ps'][:], b['ps'][:], rtol=0, atol=1e-6)
 
 def _random_topo(tmp_path):
     from test_ic import make_topo

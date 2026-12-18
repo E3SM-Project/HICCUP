@@ -22,7 +22,7 @@ import numpy as np
 from hiccup import __version__
 from hiccup.check import run_check
 from hiccup import unstructured
-from hiccup.grid import MAPS, TargetGrid
+from hiccup.grid import MAPS, TargetGrid, off_nodes, same_nodes_other_map
 from hiccup.pipeline import (load_source, process_chunk, process_ic_columns, process_ic_remap,
                              target_vert)
 from hiccup.sources.ic import ICCache, ICColumns
@@ -246,7 +246,8 @@ def create_output(out, cfg, run_id='', stripe=STRIPE_COUNT, log=print):
         calendar='noleap')
     var('date', 'i4', ('time',), '1', 'current date (YYYYMMDD)')
     var('datesec', 'i4', ('time',), 's', 'current seconds of current date')
-    var('chunk_done', 'i1', ('nchunk',), '1',
+    # i4, not i1: EAMxx refuses a file that holds any byte variable
+    var('chunk_done', 'i4', ('nchunk',), '1',
         'restart flag: 1 once the chunk of columns is written', chunk_size=np.int64(cfg['chunk']))
     var('check_status', 'S1', ('status_len',), '1',
         'result of hiccup check: pending, passed, failed')
@@ -620,6 +621,7 @@ def build_remap(ic, cfg, task, log):
         raise ValueError('non-finite topography/coordinates')
     t1 = time.time()
     remap = unstructured.Remap(slat, slon, tlat, tlon)
+    remap.tree                          # built here, so the log times it
     del slat, slon
     log(f'task {task}: KD-tree over {remap.nsrc} source columns: coordinates read in '
         f'{t1 - t0:.0f} s, trees built in {time.time() - t1:.0f} s, rss {rss_gb():.1f} GB')
@@ -630,7 +632,9 @@ def same_columns(ic, c0, c1, lat, lon, tol=1.0e-4):
     """With --horiz none the source columns must be the target columns: compare
     the IC's own coordinates, where it has them, and those of --src-topo, if
     given, with lat_d, lon_d. tol [deg] allows for coordinates stored in
-    float32. Longitudes at the poles may differ. Returns the source's own
+    float32. Longitudes at the poles may differ. --src-topo may also have
+    the same nodes under another cubed_sphere_map (an IC made from it with
+    --cubed-sphere-map); the IC's own must be the target's. Returns the source's own
     lat, lon (the IC's, else those of --src-topo, else None), whose
     longitudes define the east/north basis of its winds."""
     basis = None
@@ -640,13 +644,19 @@ def same_columns(ic, c0, c1, lat, lon, tol=1.0e-4):
             continue
         if basis is None:
             basis = (slat, slon)
-        dlon = np.abs((slon - lon + 180.0) % 360.0 - 180.0)
-        bad = (np.abs(slat - lat) > tol) | ((dlon > tol) & (np.abs(lat) < 90.0 - tol))
+        bad = off_nodes(slat, slon, lat, lon, tol)
+        if bad.any() and what == '--src-topo' and same_nodes_other_map(slat, slon, lat, lon,
+                                                                         ic.ncol):
+            continue        # the same nodes under another cubed_sphere_map
         if bad.any():
             k = int(np.argmax(bad))
+            hint = (': its nodes are the same under another cubed_sphere_map, so give '
+                    '--cubed-sphere-map for the map it is on, or use --horiz kdtree'
+                    if what == 'the IC' and same_nodes_other_map(slat, slon, lat, lon, ic.ncol)
+                    else '')
             raise ValueError(f'--horiz none: column {c0 + k} of {what} is at ({slat[k]:.6f}, '
                              f'{slon[k]:.6f}), the target at ({lat[k]:.6f}, {lon[k]:.6f}); '
-                             f'{what} is not on the --topo grid')
+                             f'{what} is not on the --topo grid{hint}')
     return basis
 
 

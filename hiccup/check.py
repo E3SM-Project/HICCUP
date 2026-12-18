@@ -39,6 +39,11 @@ def recomputed_z500(d, pi):
 def analysed_z500(ref_pl, lat, lon, hour, date=None):
     """Analysed 500 hPa height [m], bilinear at lat, lon [deg]. ref_pl:
     pressure-level file with ERA5 z (geopotential) or MERRA-2 H (height)."""
+    return interp_z500(load_z500(ref_pl, hour, date), lat, lon)
+
+
+def load_z500(ref_pl, hour, date=None):
+    """(z500 [m] on the lat-lon grid, lat, lon) from a pressure-level file."""
     with nc.Dataset(ref_pl) as e:
         levname = 'pressure_level' if 'pressure_level' in e.variables else 'lev'
         latname = 'latitude' if 'latitude' in e.variables else 'lat'
@@ -50,6 +55,12 @@ def analysed_z500(ref_pl, lat, lon, hour, date=None):
         if zname == 'z':
             zf /= G                                       # geopotential -> height
         elat, elon = check_grid(e[latname][:].data, e[lonname][:].data)
+    return zf, elat, elon
+
+
+def interp_z500(z, lat, lon):
+    """Bilinear interpolation of load_z500's field z to lat, lon [deg]."""
+    zf, elat, elon = z
     jj, ii, wy, wx = horiz.horiz_stencil(lat, lon, float(elat[0]), float(elat[1] - elat[0]),
                                          elat.size, float(elon[0]), float(elon[1] - elon[0]),
                                          elon.size, False)
@@ -77,9 +88,10 @@ def averaged_z500(cfg, lat, lon, ze):
     h_s, h_t = r.spacing(unstructured.to_xyz(lat, lon))
     k = np.flatnonzero(h_t > unstructured.COARSE_RATIO * h_s)
     ze = ze.copy()
+    zref = load_z500(cfg['ref'], cfg['hour'], cfg['date']) if k.size else None
     for a, b, ptr, col, w, _ in r.blocks(lat[k], lon[k], PAIRS):
         src, inv = np.unique(col, return_inverse=True)
-        z = analysed_z500(cfg['ref'], slat[src], slon[src], cfg['hour'], cfg['date'])
+        z = interp_z500(zref, slat[src], slon[src])
         ze[k[a:b]] = np.add.reduceat(w * z[inv], ptr[:-1])
     return ze, k.size
 

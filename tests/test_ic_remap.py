@@ -14,7 +14,7 @@ from hiccup.ic import make_config, make_ic
 from hiccup.sources.ic import ICCache, ICColumns
 
 from synthetic import make_era5_ml, np4_grid
-from test_ic import DATE, HOUR, VERT, config, quiet
+from test_ic import DATE, HOUR, VERT, config, quiet, unreadable_by_eamxx
 from test_targets_ic_source import L128
 
 CORE = ('T_mid', 'U', 'V', 'qv', 'qc', 'qi', 'o3_volume_mix_ratio')
@@ -184,6 +184,7 @@ def test_remap_passes_check_and_carries_extras(grids, tmp_path, ne):
     logs = []
     assert make_ic(out, remap_config(grids, ne), task=0, ntasks=1, log=logs.append) == 0
     assert any('KD-tree over 3458 source columns' in s for s in logs)
+    assert unreadable_by_eamxx(out) == []        # carried extras included
     with nc.Dataset(out) as o, nc.Dataset(grids[f'era5_{ne}']) as e, nc.Dataset(grids[ne]) as t:
         assert nc.chartostring(o['check_status'][:]) == 'passed'
         assert len(o.dimensions['ncol']) == len(t.dimensions['ncol_d'])
