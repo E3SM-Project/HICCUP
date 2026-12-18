@@ -9,6 +9,8 @@ import netCDF4 as nc
 import numpy as np
 import pytest
 
+from hiccup.constants import G
+
 from hiccup import unstructured
 from hiccup.ic import make_config, make_ic
 from hiccup.sources.ic import ICCache, ICColumns
@@ -23,7 +25,7 @@ CORE = ('T_mid', 'U', 'V', 'qv', 'qc', 'qi', 'o3_volume_mix_ratio')
 def np4_topo(path, ne):
     """Topography file on an ne x ne np4 grid, with the surface of test_ic.make_topo."""
     lat, lon = np4_grid(ne)
-    phis = 9.80616 * np.clip(2500 * np.exp(-((lat - 35) ** 2 + (lon - 85) ** 2) / 80.0)
+    phis = G * np.clip(2500 * np.exp(-((lat - 35) ** 2 + (lon - 85) ** 2) / 80.0)
                              + 800 * np.sin(np.deg2rad(3 * lon)) ** 2, 0, None)
     with nc.Dataset(path, 'w') as t:
         t.createDimension('ncol_d', lat.size)

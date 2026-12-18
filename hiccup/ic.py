@@ -160,6 +160,12 @@ def read_config(out):
         return json.loads(o.hiccup_config), getattr(o, 'hiccup_run_id', '')
 
 
+def stored_method(out):
+    """The surface adjustment method an output file was made with."""
+    with nc.Dataset(out) as o:
+        return getattr(o, 'surface_adjust_method', None)
+
+
 def chunk_ranges(ncol, chunk):
     return [(c, min(c + chunk, ncol)) for c in range(0, ncol, chunk)]
 
@@ -343,6 +349,10 @@ def prepare(out, cfg, task, ntasks, force, run_id, wait, log, stripe=STRIPE_COUN
                 if diff:
                     raise ValueError(f'{out} was made with different settings ({", ".join(diff)}); '
                                      'use the same arguments to resume, or --force to start over')
+                method = stored_method(out)
+                if method != SURFACE_ADJUST_METHOD:
+                    raise ValueError(f'{out} was made with {method}, this version has '
+                                     f'{SURFACE_ADJUST_METHOD}: use --force to start over')
                 return stored
         if time.time() - t0 > wait:
             raise TimeoutError(f'task {task}: no output file from task 0 after {wait:.0f} s')

@@ -34,7 +34,7 @@ with $\gamma$ reduced so that the extrapolated $T_v$ never exceeds 290.5 K (Tren
 
 **7. State adjustment.** Supersaturation with respect to liquid is removed using EAMxx's Murphy-Koop formula (supersaturation over ice up to liquid saturation is allowed, as in P3), qv is floored at 1e-12, and for EAMxx ozone is converted to volume mixing ratio (EAM keeps it as a mass mixing ratio). For ERA5 and IFS, snow is added to cloud ice unless `--no-snow-to-ice` is given. This produces a short burst of precipitation in the first model step and no lasting difference in Ben's test runs.
 
-Steps 2 to 5 are the standardized surface adjustment, named `surface-adjust v1`. Steps 2 to 4 (surface pressure, and optionally T, on the new surface) can be called on plain arrays as `hiccup.surface.adjust_columns`; the wind lookup of step 5 runs only inside `hiccup ic`. Any change to its numbers changes the name, not just the package version, and a regression test pins its answers on a fixed set of columns.
+Steps 2 to 5 are the standardized surface adjustment, named `surface-adjust v2`. Steps 2 to 4 (surface pressure, and optionally T, on the new surface) can be called on plain arrays as `hiccup.surface.adjust_columns`; the wind lookup of step 5 runs only inside `hiccup ic`. Any change to its numbers changes the name, not just the package version, and a regression test pins its answers on a fixed set of columns.
 
 ## What the file records
 

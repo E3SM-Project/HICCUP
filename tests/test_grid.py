@@ -155,6 +155,13 @@ def test_cubed_sphere_map(era5_pl, tmp_path):
     with pytest.raises(ValueError, match='different settings'):
         make_ic(out, make_config(topo=NE30, cubed_sphere_map=2, **era5_pl['base']), task=0,
                 ntasks=1, log=quiet)
+    # a file from another surface adjustment method is not resumed
+    old = str(tmp_path / 'old.nc')
+    shutil.copy(out, old)
+    with nc.Dataset(old, 'a') as o:
+        o.surface_adjust_method = 'surface-adjust v1'
+    with pytest.raises(ValueError, match='made with surface-adjust v1'):
+        make_ic(old, cfg, task=0, ntasks=1, log=quiet)
     # --horiz none onto the other map's nodes is refused: they are other columns
     cfg = make_config(source='ic', atm=out, topo=NE30, vert=VERT, horiz='none', **PL)
     with pytest.raises(ValueError, match='not on the --topo grid: its nodes are the same under '

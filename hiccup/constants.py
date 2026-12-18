@@ -3,7 +3,9 @@ Physical constants and the saturation formula, as EAMxx defines them.
 
 Values follow components/eamxx/src/share/physics/physics_constants.hpp, so an IC
 built with them is hydrostatically consistent with the model's own equation of
-state, and the supersaturation limit matches P3's.
+state, and the supersaturation limit matches P3's. EAMxx takes most of them
+from E3SM's shared constants (share/util_cxx/pcd_const.h); they are written
+here the same way, so the arithmetic gives the same doubles.
 """
 import math
 
@@ -11,11 +13,14 @@ from numba import njit
 
 # --------------------------------------------------------------------------------------------------
 # EAMxx constants
-RD = 287.042             # dry air gas constant [J/kg/K]
-RV = 461.505             # water vapour gas constant [J/kg/K]
-G = 9.80616              # gravity [m/s2]
-MWDRY = 28.966           # dry air molar mass [g/mol]
-MWH2O = 18.016           # water molar mass [g/mol]
+R_GAS = 6.02214076e+23 * 1.380649e-23    # molar gas constant, Avogadro x Boltzmann [J/mol/K]
+MWDRY_KG = 0.028966      # dry air molar mass [kg/mol]
+MWH2O_KG = 0.018016      # water molar mass [kg/mol]
+RD = R_GAS / MWDRY_KG    # dry air gas constant [J/kg/K]
+RV = R_GAS / MWH2O_KG    # water vapour gas constant [J/kg/K]
+G = 9.80665              # standard gravity [m/s2]
+MWDRY = 1000 * MWDRY_KG  # dry air molar mass [g/mol]
+MWH2O = 1000 * MWH2O_KG  # water molar mass [g/mol]
 MWO3 = 47.9982           # ozone molar mass [g/mol]
 EP2 = MWH2O / MWDRY
 ZVIR = RV / RD - 1.0     # Tv = T*(1 + ZVIR*q), q = specific humidity

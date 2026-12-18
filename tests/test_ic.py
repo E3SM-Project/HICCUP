@@ -15,6 +15,7 @@ import pytest
 from hiccup import __version__, sources
 from hiccup.check import run_check
 from hiccup.cli import main
+from hiccup.constants import G
 from hiccup.ic import make_config, make_ic
 from hiccup.sources import common
 from hiccup.writer import ColumnWriter
@@ -44,7 +45,7 @@ def make_topo(path, ncol=3000, seed=1):
     rng = np.random.default_rng(seed)
     lat = np.rad2deg(np.arcsin(rng.uniform(-1, 1, ncol)))
     lon = rng.uniform(0, 360, ncol)
-    phis = 9.80616 * np.clip(2500 * np.exp(-((lat - 35) ** 2 + (lon - 85) ** 2) / 80.0)
+    phis = G * np.clip(2500 * np.exp(-((lat - 35) ** 2 + (lon - 85) ** 2) / 80.0)
                              + 800 * np.sin(np.deg2rad(3 * lon)) ** 2, 0, None)
     with nc.Dataset(path, 'w') as t:
         t.createDimension('ncol_d', ncol)
@@ -94,7 +95,7 @@ def test_one_call_creates_fills_checks(inputs, tmp_path):
     with nc.Dataset(out) as o:
         assert o.data_model == 'NETCDF3_64BIT_DATA'
         assert o.hiccup_version == __version__
-        assert o.surface_adjust_method == 'surface-adjust v1'
+        assert o.surface_adjust_method == 'surface-adjust v2'
         assert o.horizontal_interpolation == 'bicubic' and o.wind_tf_depth == 15000.0
         assert json.loads(o.hiccup_config)['source'] == 'era5-ml'
         assert np.all(o['chunk_done'][:] == 1) and o['chunk_done'].size == 5
