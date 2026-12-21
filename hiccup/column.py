@@ -71,7 +71,7 @@ def column_kernel(is_ml, a_full, b_full, a_half, b_half,
                   T_o, q_o, u_o, v_o, trc_o, ps_o, diag):
     """Per target column:
       - source column, its geopotential and the surface pressure on the model
-        surface: surface-adjust v1 steps 1 to 4 (hiccup.surface)
+        surface: surface-adjust v2 steps 1 to 4 (hiccup.surface)
       - remap to target levels p = hyam*P0 + hybm*ps_m:
           T linear in ln p, following the step 4 lapse rate below the source
           surface (step 5);

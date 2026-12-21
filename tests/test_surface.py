@@ -1,6 +1,6 @@
 """
 Regression and consistency tests of the standardized surface adjustment
-(surface-adjust v1). The stored answers pin the method: if a change moves
+(surface-adjust v2). The stored answers pin the method: if a change moves
 them, it is a new method version, so bump SURFACE_ADJUST_METHOD and store the
 new answers on purpose.
 """
@@ -22,16 +22,16 @@ CASES = [(9.5e4, 500.0, 1500.0, 285.0),
          (1.0e5, 0.0, 0.0, 300.0),
          (7.0e4, 3000.0, 3400.0, 265.0)]
 
-PS_EXPECTED = np.array([84213.32925118245, 92202.38033310937, 95447.02924937398,
-                        90013.19962304679, 100000.00000000001, 66487.04941797124])
+PS_EXPECTED = np.array([84212.82135058413, 92202.4909834708, 95447.86434429733,
+                        90013.45566199145, 100000.00000000001, 66486.87910147771])
 
 # T on target levels -1, -6 and -20 (bottom up)
-T_EXPECTED = np.array([[278.22969603429647, 270.4212990160649, 228.88335046724188],
-                       [280.9584242301867, 272.7863221509525, 229.38647731065117],
-                       [288.45699116665685, 288.03554938625547, 242.19099742367544],
-                       [296.0010076888533, 290.2756814629231, 244.50709373987715],
-                       [299.6353568662892, 290.6707211090882, 243.06689962837962],
-                       [262.15450779314074, 255.60583377029218, 220.340327807126]])
+T_EXPECTED = np.array([[278.2293788975476, 270.4210091737331, 228.8832067152246],
+                       [280.95840626437797, 272.7863805783127, 229.3865071663042],
+                       [288.45700030284564, 288.03553883949144, 242.19123023834774],
+                       [296.0009719448117, 290.2758285195905, 244.50716820542644],
+                       [299.635337074274, 290.6707211090882, 243.06689962837962],
+                       [262.1543804153743, 255.6057193763389, 220.34027529826622]])
 
 
 def source_levels(nsrc=60):
@@ -66,7 +66,7 @@ def fixed_columns():
 # --------------------------------------------------------------------------------------------------
 # Tests
 def test_method_name():
-    assert surface.SURFACE_ADJUST_METHOD == 'surface-adjust v1'
+    assert surface.SURFACE_ADJUST_METHOD == 'surface-adjust v2'
 
 
 def test_regression_fixed_columns():

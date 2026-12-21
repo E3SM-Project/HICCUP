@@ -15,8 +15,9 @@ EAMxx IC variables are laid out (time, ncol, ...), so a column range is one
 contiguous byte range; EAM's (time, lev, ncol) gives one range per level.
 Workers never touch the header, so no locking or MPI-IO is needed.
 
-The same mechanism sets and reads the one-byte restart flags of the
-chunk_done variable, so restart state lives in the output file itself.
+The same mechanism sets and reads the restart flags of the chunk_done
+variable, so restart state lives in the output file itself. They are 4-byte
+ints: EAMxx refuses to open a file with a byte variable in it, read or not.
 """
 import os
 import struct
@@ -300,27 +301,36 @@ class ColumnWriter:
         if hasattr(os, 'posix_fadvise'):
             os.posix_fadvise(self.fd, 0, 0, os.POSIX_FADV_DONTNEED)
 
+    # flag variables: int, or byte in files from HICCUP 2.0.0 (still resumed)
+    FLAG_SIZE = {4: 4, 1: 1, 7: 1}
+
     def _flag_offset(self, name, index):
+        """(byte offset, element size) of element index of a 1D flag variable."""
         v = self.vars[name]
-        if v['type'] not in (1, 7) or len(v['dims']) != 1:
-            raise ValueError(f'{name}: flags must be a 1D byte variable')
+        if v['type'] not in self.FLAG_SIZE or len(v['dims']) != 1:
+            raise ValueError(f'{name}: flags must be a 1D int or byte variable')
         if not 0 <= index < self.dims[v['dims'][0]]:
             raise IndexError(f'{name}: index {index} out of range')
-        return v['begin'] + index
+        size = self.FLAG_SIZE[v['type']]
+        return v['begin'] + index * size, size
 
     def set_flag(self, name, index, value=1):
-        """Set one byte of a 1D byte variable, after fsync-ing the data written
-        so far, so a set flag never stands for data still in a cache."""
+        """Set one element of a 1D flag variable (one aligned write of 4 bytes,
+        big-endian, or 1 byte), after fsync-ing the data written so far, so a
+        set flag never stands for data still in a cache."""
         os.fsync(self.fd)
-        os.pwrite(self.fd, bytes([value]), self._flag_offset(name, index))
+        off, size = self._flag_offset(name, index)
+        os.pwrite(self.fd, int(value).to_bytes(size, 'big', signed=True), off)
 
     def read_flags(self, name):
-        """All bytes of a 1D byte variable, read from disk (a region never
+        """All elements of a 1D flag variable, read from disk (a region never
         written reads as 0)."""
         v = self.vars[name]
         n = self.dims[v['dims'][0]]
-        buf = os.pread(self.fd, n, self._flag_offset(name, 0))
-        return list(buf) + [0] * (n - len(buf))
+        off, size = self._flag_offset(name, 0)
+        buf = os.pread(self.fd, n * size, off)
+        buf += bytes(n * size - len(buf))
+        return [int(x) for x in np.frombuffer(buf, '>i4' if size == 4 else 'i1')]
 
     def write_text(self, name, text):
         """Overwrite a 1D char variable with text, padded with NUL bytes."""

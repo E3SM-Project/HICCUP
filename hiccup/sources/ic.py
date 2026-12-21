@@ -30,6 +30,7 @@ import netCDF4 as nc
 import numpy as np
 
 from hiccup.constants import MWDRY, MWO3, P0_DEFAULT
+from hiccup.grid import off_nodes, same_nodes_other_map
 
 # --------------------------------------------------------------------------------------------------
 # Names
@@ -174,9 +175,14 @@ class ICColumns:
             raise ValueError(f'{name}: non-finite or fill values in columns {c0}:{c1}')
         return a
 
+    def _topo_has_coords(self):
+        """Whether --src-topo has lat_d, lon_d (not every topography file does)."""
+        return (self.topo is not None and 'lat_d' in self.topo.variables
+                and 'lon_d' in self.topo.variables)
+
     def topo_lat_lon(self, c0, c1):
-        """Coordinates of the --src-topo columns, if one was given."""
-        if self.topo is None:
+        """Coordinates of the --src-topo columns, if it was given and has them."""
+        if self.topo is None or not self._topo_has_coords():
             return None, None
         return (np.asarray(self.topo['lat_d'][c0:c1], np.float64),
                 np.asarray(self.topo['lon_d'][c0:c1], np.float64))
@@ -191,24 +197,25 @@ class ICColumns:
     def has_coords(self):
         """Whether the IC or --src-topo gives the source columns' lat, lon."""
         v = self.ds.variables
-        return (self.topo is not None or ('lat' in v and 'lon' in v)
+        return (self._topo_has_coords() or ('lat' in v and 'lon' in v)
                 or ('lat_d' in v and 'lon_d' in v))
 
     def coords(self):
         """Every source column's lat, lon [deg], for a horizontal remap: the
         IC's own, else those of --src-topo. Where both have them they must
-        agree (longitudes except at the poles). The IC's come first because
-        its longitudes define the east/north basis of its winds, which at a
-        pole can differ from the topography file's."""
+        agree (longitudes except at the poles), or be the same nodes of a
+        uniform cubed sphere under another cubed_sphere_map. The IC's come
+        first because its longitudes define the east/north basis of its
+        winds, which at a pole can differ from the topography file's."""
         ic = self.lat_lon(0, self.ncol)
         topo = self.topo_lat_lon(0, self.ncol)
         if ic[0] is None and topo[0] is None:
             raise ValueError(f'{self.path} has no lat, lon: give the source grid with --src-topo')
         if ic[0] is not None and topo[0] is not None:
-            dlon = np.abs((ic[1] - topo[1] + 180.0) % 360.0 - 180.0)
-            bad = ((np.abs(ic[0] - topo[0]) > 1.0e-4)
-                   | ((dlon > 1.0e-4) & (np.abs(topo[0]) < 89.9999)))
-            if bad.any():
+            bad = off_nodes(ic[0], ic[1], topo[0], topo[1])
+            # an IC made with --cubed-sphere-map from this topography has the
+            # same nodes under the other map
+            if bad.any() and not same_nodes_other_map(*topo, *ic, self.ncol):
                 k = int(np.argmax(bad))
                 raise ValueError(f'column {k} of {self.path} is at ({ic[0][k]:.6f}, '
                                  f'{ic[1][k]:.6f}), of --src-topo at ({topo[0][k]:.6f}, '
